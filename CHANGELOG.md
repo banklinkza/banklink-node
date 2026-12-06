@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.0 — unreleased
+
+- **Hosted links name their customer key.** `linkRequests.create` / `accessRequests.create` (and `get`) return a `url` ending in `#protocol=v2&kid=ck_…`, written by the client: the `customerKeyId` you passed, otherwise the key the API reported. link.banklink.co.za refuses to lock the customer's login to any other key. Browsers never send a fragment to a server, so the binding can't be changed after you hand the link out. Send the URL unchanged.
+- `create` throws `KeyMismatchError` (and revokes the new link) if the API answers with a different key than the `customerKeyId` you passed, or if the client's configured `key` can't open what the link would produce.
+- New export `bindHostedUrl(url, kid)` from `@banklink/sdk/v2`, for links stored before this release.
+- **v2 sandbox.** A test key (`sk_test_…`) with the `v2` scope now works with every v2 call: same requests, results, progress events and errors as live, on synthetic data. No bank is contacted and nothing is billed. See docs.banklink.co.za/v2/sandbox.
+- Test keys trust only the sandbox worker root (`SANDBOX_ROOT_KEYS`, exported) and live keys only the production roots, so a sandbox job can't release anything to a real worker, and a live job never to the sandbox.
+- Sandbox host lists never touch `hostVersionCache`, so one cache can serve live and test clients.
+- With a test key the customer key is derived from the seed under a sandbox HKDF label, so the same seed gives a different key pair in test mode and a test-key client can never unwrap a live saved login. Use a separate seed for test mode all the same.
+- With a test key, `profiles.create` and `profiles.syncOnce` accept only the sandbox test usernames (`SANDBOX_USERNAMES`) and throw `SandboxLoginOnlyError` before any request otherwise, so a real login is never sent to the sandbox. Every other field is replaced with a fixed value derived from the test username (`sandboxFields`) before anything is encrypted, so nothing passed there leaves the process.
+- Test logins: `user_locked` fails with `bank_login_failed`, as live; new `user_banking_off` fails with `online_banking_disabled`.
+- Hosted request URLs are checked before they're returned: they must be on the hosted page (`hostedOrigin` option, default `https://link.banklink.co.za`) and carry a request token of the right kind whose mode matches the key (live keys `lr2_`/`ar2_`, or pre-December `lr_`/`ar_`; test keys `lr2_test_`/`ar2_test_`). Otherwise `HostedUrlInvalidError` (new export) is thrown and a link just created is revoked. A link without a named key gets `#protocol=v2` from the client.
+- `sandbox_limit` (a test-mode quota) is passed through as its own `CeremonyError` code.
+
 ## 0.7.0 — 2026-12-03
 
 - **Post-quantum by default.** `postQuantum` is now on unless set to `false`. `keys.init`, `keys.rotate` and one-off jobs use suite-2 keys (X-Wing + Ed25519/ML-DSA-65), and every job refuses a worker whose per-job key is classical. Production workers have issued post-quantum per-job keys since 2026-12-03.
