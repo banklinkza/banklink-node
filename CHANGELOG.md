@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.8.0 — unreleased
+## 0.8.0 — 2026-12-10
 
 - **Hosted links name their customer key.** `linkRequests.create` / `accessRequests.create` (and `get`) return a `url` ending in `#protocol=v2&kid=ck_…`, written by the client: the `customerKeyId` you passed, otherwise the key the API reported. link.banklink.co.za refuses to lock the customer's login to any other key. Browsers never send a fragment to a server, so the binding can't be changed after you hand the link out. Send the URL unchanged.
 - `create` throws `KeyMismatchError` (and revokes the new link) if the API answers with a different key than the `customerKeyId` you passed, or if the client's configured `key` can't open what the link would produce.
