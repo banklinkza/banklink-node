@@ -14,7 +14,11 @@ This package implements every step of that protocol, so neither your code nor ou
 
 Most developers should use [`@banklink/sdk`](../node), which calls this package for you. The full specification is [`docs/architecture/ceremony/00-shared-contract-and-crypto.md`](../../../docs/architecture/ceremony/00-shared-contract-and-crypto.md) in the BankLink repository.
 
-Suite 2 (0.3.0) protects stored and relayed credentials against "harvest now, decrypt later". A key's length selects its suite, and one customer seed derives both suites, so moving to suite 2 is a local re-wrap. See contract 00 §2a in the BankLink repository.
+Suite 2 (0.3.0) protects stored and relayed credentials against "harvest now, decrypt later". A key's length selects its suite, and one customer seed derives both suites, so moving to suite 2 is a local re-wrap. See contract 00 §2a and [07-post-quantum-migration](../../../docs/architecture/ceremony/07-post-quantum-migration.md).
+
+Account choice (0.4.0) lets the customer pick which accounts a sync reads, after sign-in and before any fetch. The account list is sealed to a per-job chooser key carried inside the release (`generateChooserKeys`, `workerSealAccounts`, `customerOpenAccounts`), and the choice goes back as a `choice` release (`customerBuildChoiceRelease`, `workerOpenChoice`). See [08-account-choice](../../../docs/architecture/ceremony/08-account-choice.md).
+
+Remembered choice (0.5.0) keeps the customer's choice (or a pending marker: a choice is owed) with a saved login, inside `C` (`CredentialPlaintext.accounts`, `assertAccountMemory`, `isPendingMemory`, `memoryKey`), so BankLink never sees it. A plaintext with `accounts` is `v: 2`, so older workers refuse it rather than drop it. A chooser is allowed on `link` too, the choice release may carry `remember` (`workerOpenChoiceRelease`), listed accounts may carry `remembered: true`, and `workerFinish` takes `accounts` (new memory, `null` to clear, absent to keep: rotation now keeps it). A hosted link, which signs with a per-job key, names the org's real key in `saveTo` so the new saved login is locked to it. See 08 §7.
 
 ## Install
 
@@ -32,7 +36,7 @@ npm run build             # dist/ (ESM + CJS + types)
 npm run tools -- help     # ceremony-tools: worker host list prepare / assemble / verify
 ```
 
-`test-vectors/v1.json` is **frozen**. Any implementation of the protocol (for example a future Python SDK) must open every value in it and reproduce the deterministic ones.
+`test-vectors/v1.json` is **frozen**. Any implementation of the protocol (including future ports) must open every value in it and reproduce the deterministic ones.
 
 ## Licence
 

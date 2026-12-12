@@ -2,12 +2,14 @@ import { b64uDecode, compact, fromUtf8, sha256b64u, utf8 } from "./encoding.js";
 import { fail } from "./errors.js";
 import { assertFields } from "./envelope.js";
 import { hpkeOpen, hpkeSeal } from "./hpke.js";
-import { isPostQuantumEncKey } from "./suite.js";
-import { assertCustomerPublicKey, signDomain, verifyDomain, type CustomerKeys, type CustomerPublicKey } from "./keys.js";
+import { decodeEncPublicKey, isPostQuantumEncKey } from "./suite.js";
+import {
+  assertCustomerPublicKey, signDomain, verifyDomain, type ChooserKeys, type ChooserPublicKey, type CustomerKeys, type CustomerPublicKey,
+} from "./keys.js";
 import { defaultClock, defaultRng, isTimestamp, toTimestamp, type RuntimeOpts } from "./runtime.js";
 import { assertTicket, ticketHash, type Ticket } from "./ticket.js";
 
-export type ReleasePayloadMode = "dek" | "fields" | "otp";
+export type ReleasePayloadMode = "dek" | "fields" | "otp" | "choice";
 
 /** Sync parameters travel inside the sealed release, so the API never learns them. */
 export interface ReleaseRequestParams {
@@ -27,8 +29,29 @@ export interface Release {
   otp?: string;
   customer?: CustomerPublicKey;
   rekeyTo?: CustomerPublicKey;
+  /**
+   * 08 §7.2: the key a hosted link's saved login is locked to. `fields` mode on a `link` ticket with a profileId only
+   * (and required there with a chooser); `encPub` must equal `customer.encPub`, so a release can't send the login to
+   * any key but the one the result is sealed to.
+   */
+  saveTo?: CustomerPublicKey;
   request?: ReleaseRequestParams;
+  /** Account choice (08 §2.1, §7.2): the key the account list is sealed to. `dek`/`fields` on `sync` or `link` only. */
+  chooser?: ChooserPublicKey;
+  /** Mode `choice` only (08 §2.3): the refs the customer chose. */
+  accounts?: string[];
+  /** Mode `choice` only (08 §7.2): save (true) or forget (false) the choice on the saved login; absent = no change. */
+  remember?: boolean;
 }
+
+/** Account refs are opaque, worker-chosen ids (08 §2.2). */
+export const ACCOUNT_REF_RE = /^[a-z0-9]{1,16}$/;
+export const MAX_CHOICE_ACCOUNTS = 50;
+
+/** 1–50 unique refs, each matching ACCOUNT_REF_RE. */
+const isRefList = (a: unknown): a is string[] =>
+  Array.isArray(a) && a.length >= 1 && a.length <= MAX_CHOICE_ACCOUNTS
+  && a.every((r) => typeof r === "string" && ACCOUNT_REF_RE.test(r)) && new Set(a).size === a.length;
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -49,6 +72,24 @@ const keyOrFail = (k: unknown): CustomerPublicKey => {
   }
 };
 
+/**
+ * 08 §2.1, §7.2: a chooser only on sync or link, never with named accounts, and never a downgrade: when the customer's
+ * encryption key is post-quantum, the account list must not travel under X25519.
+ */
+function assertChooser(c: unknown, ticket: Ticket, customer: CustomerPublicKey, request: ReleaseRequestParams | undefined): ChooserPublicKey {
+  const x = c as ChooserPublicKey;
+  if (!x || typeof x !== "object" || Array.isArray(x) || typeof x.encPub !== "string") fail("release_invalid");
+  try {
+    decodeEncPublicKey(x.encPub);
+  } catch {
+    fail("release_invalid");
+  }
+  if (ticket.operation !== "sync" && ticket.operation !== "link") fail("release_invalid");
+  if (request?.accounts !== undefined && request.accounts.length > 0) fail("release_invalid");
+  if (isPostQuantumEncKey(customer.encPub) && !isPostQuantumEncKey(x.encPub)) fail("release_invalid");
+  return { encPub: x.encPub };
+}
+
 /** Validate a release against the ticket it was sealed to (00 §9). Returns a clean copy. */
 export function assertRelease(r: unknown, ticket: Ticket): Release {
   const x = r as Release;
@@ -58,13 +99,23 @@ export function assertRelease(r: unknown, ticket: Ticket): Release {
 
   if (x.mode === "otp") {
     if (typeof x.otp !== "string" || x.otp.length < 1 || x.otp.length > 32) fail("release_invalid");
-    if (x.dek !== undefined || x.fields !== undefined || x.customer !== undefined || x.rekeyTo !== undefined || x.request !== undefined) fail("release_invalid");
+    if (x.dek !== undefined || x.fields !== undefined || x.customer !== undefined || x.rekeyTo !== undefined || x.request !== undefined
+      || x.chooser !== undefined || x.accounts !== undefined || x.remember !== undefined || x.saveTo !== undefined) fail("release_invalid");
     return { ...base, mode: "otp", otp: x.otp };
+  }
+  if (x.mode === "choice") {
+    // Bound to the ticket like otp; no approval, so nothing else may ride along.
+    if (!isRefList(x.accounts)) fail("release_invalid");
+    if (x.remember !== undefined && typeof x.remember !== "boolean") fail("release_invalid");
+    if (x.dek !== undefined || x.fields !== undefined || x.device !== undefined || x.otp !== undefined || x.customer !== undefined
+      || x.rekeyTo !== undefined || x.request !== undefined || x.chooser !== undefined || x.saveTo !== undefined) fail("release_invalid");
+    return compact({ ...base, mode: "choice" as const, accounts: [...x.accounts], remember: x.remember });
   }
   if (x.mode !== ticket.releaseMode) fail("release_invalid");
   const customer = keyOrFail(x.customer);
   const request = x.request === undefined ? undefined : assertRequestParams(x.request);
-  if (x.otp !== undefined) fail("release_invalid");
+  if (x.otp !== undefined || x.accounts !== undefined || x.remember !== undefined) fail("release_invalid");
+  const chooser = x.chooser === undefined ? undefined : assertChooser(x.chooser, ticket, customer, request);
 
   if (x.mode === "dek") {
     if (typeof x.dek !== "string") fail("release_invalid");
@@ -73,7 +124,7 @@ export function assertRelease(r: unknown, ticket: Ticket): Release {
     } catch {
       fail("release_invalid");
     }
-    if (x.fields !== undefined || x.device !== undefined) fail("release_invalid");
+    if (x.fields !== undefined || x.device !== undefined || x.saveTo !== undefined) fail("release_invalid");
     let rekeyTo: CustomerPublicKey | undefined;
     if (ticket.operation === "rekey") {
       rekeyTo = keyOrFail(x.rekeyTo);
@@ -84,7 +135,7 @@ export function assertRelease(r: unknown, ticket: Ticket): Release {
     } else if (x.rekeyTo !== undefined) {
       fail("release_invalid");
     }
-    return compact({ ...base, mode: "dek" as const, dek: x.dek, customer, rekeyTo, request });
+    return compact({ ...base, mode: "dek" as const, dek: x.dek, customer, rekeyTo, request, chooser });
   }
 
   // fields
@@ -95,7 +146,18 @@ export function assertRelease(r: unknown, ticket: Ticket): Release {
   }
   if (x.dek !== undefined || x.rekeyTo !== undefined) fail("release_invalid");
   if (x.device !== undefined && (typeof x.device !== "object" || x.device === null || Array.isArray(x.device))) fail("release_invalid");
-  return compact({ ...base, mode: "fields" as const, fields: x.fields, device: x.device, customer, request });
+  const savedLink = ticket.operation === "link" && ticket.profileId !== null;
+  let saveTo: CustomerPublicKey | undefined;
+  if (x.saveTo !== undefined) {
+    if (!savedLink) fail("release_invalid");
+    saveTo = keyOrFail(x.saveTo);
+    // The saved login goes only to the key the result is sealed to (which also rules out a suite downgrade).
+    if (saveTo.encPub !== customer.encPub) fail("release_invalid");
+    if (isPostQuantumEncKey(customer.encPub) && !isPostQuantumEncKey(saveTo.encPub)) fail("release_invalid");
+  }
+  // 08 §7.2: a choice on a saved fields-mode link can only be kept by locking the new login to saveTo.
+  if (chooser && savedLink && !saveTo) fail("release_invalid");
+  return compact({ ...base, mode: "fields" as const, fields: x.fields, device: x.device, customer, saveTo, request, chooser });
 }
 
 /** Seal a release to the worker's temporary key from the ticket. Payload is plain JSON (it may carry floats in device state). */
@@ -190,5 +252,68 @@ export async function openResult(sealed: string, keys: CustomerKeys, th: string,
     fail("decrypt_failed");
   }
   if (!r || r.v !== 1 || r.type !== "bl.result" || r.jobId !== expect.jobId) fail("decrypt_failed");
+  return r;
+}
+
+// ── sealed account list (08 §2.2) ────────────────────────────────────────────
+
+export const ACCOUNTS_INFO = "bl/accounts/v1";
+
+/** One account on the login, as the worker lists it for the chooser. `number` is the bank's full formatting; mask it for display. */
+export interface ChoiceAccount {
+  ref: string;
+  name: string;
+  number: string;
+  type?: string;
+  profile?: string;
+  /** 08 §7.2: the account is in the saved choice, so a UI can pre-tick it. Only ever the literal true. */
+  remembered?: true;
+}
+
+export interface AccountsPayload {
+  v: 1;
+  type: "bl.accounts";
+  jobId: string;
+  choiceExpiresAt: string;
+  /** Cap on how many accounts may be chosen (documents use 1). */
+  max?: number;
+  accounts: ChoiceAccount[];
+}
+
+const isStr = (s: unknown, max: number): s is string => typeof s === "string" && s.length <= max;
+
+/** Strict shape check. Returns a clean copy (unknown keys dropped); throws `code` on anything else. */
+export function assertAccountsPayload(p: unknown, code: "format_invalid" | "decrypt_failed" = "format_invalid"): AccountsPayload {
+  const x = p as AccountsPayload;
+  if (!x || typeof x !== "object" || Array.isArray(x) || x.v !== 1 || x.type !== "bl.accounts"
+    || typeof x.jobId !== "string" || x.jobId.length < 1 || x.jobId.length > 128 || !isTimestamp(x.choiceExpiresAt)) fail(code);
+  if (x.max !== undefined && !(Number.isSafeInteger(x.max) && x.max >= 1)) fail(code);
+  if (!Array.isArray(x.accounts) || x.accounts.length < 1 || x.accounts.length > MAX_CHOICE_ACCOUNTS) fail(code);
+  const accounts = x.accounts.map((a): ChoiceAccount => {
+    if (!a || typeof a !== "object" || Array.isArray(a) || typeof a.ref !== "string" || !ACCOUNT_REF_RE.test(a.ref)
+      || !isStr(a.name, 120) || !isStr(a.number, 40)
+      || (a.type !== undefined && !isStr(a.type, 40)) || (a.profile !== undefined && !isStr(a.profile, 120))
+      || (a.remembered !== undefined && a.remembered !== true)) fail(code);
+    return compact({ ref: a.ref, name: a.name, number: a.number, type: a.type, profile: a.profile, remembered: a.remembered });
+  });
+  if (new Set(accounts.map((a) => a.ref)).size !== accounts.length) fail(code);
+  return compact({ v: 1 as const, type: "bl.accounts" as const, jobId: x.jobId, choiceExpiresAt: x.choiceExpiresAt, max: x.max, accounts });
+}
+
+export async function sealAccounts(payload: AccountsPayload, chooser: ChooserPublicKey, th: string, opts: RuntimeOpts = {}): Promise<string> {
+  const body = assertAccountsPayload(payload);
+  return hpkeSeal(chooser.encPub, ACCOUNTS_INFO, utf8(th), utf8(JSON.stringify(body)), opts.rng ?? defaultRng);
+}
+
+export async function openAccounts(sealed: string, chooser: ChooserKeys, th: string, expect: { jobId: string }): Promise<AccountsPayload> {
+  const pt = await hpkeOpen(chooser.encPriv, chooser.encPub, ACCOUNTS_INFO, utf8(th), sealed, "decrypt_failed");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fromUtf8(pt));
+  } catch {
+    fail("decrypt_failed");
+  }
+  const r = assertAccountsPayload(parsed, "decrypt_failed");
+  if (r.jobId !== expect.jobId) fail("decrypt_failed");
   return r;
 }

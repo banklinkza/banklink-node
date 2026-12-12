@@ -4,12 +4,14 @@
  */
 import { b64u, b64uDecode } from "./encoding.js";
 import { fail } from "./errors.js";
-import { assertMeta, openC, openW, rotateEnvelope, type CredentialPlaintext, type Envelope, type EnvelopeMeta } from "./envelope.js";
-import type { HostList } from "./hostList.js";
-import { assertCustomerPublicKey, publicPart, type CustomerKeys, type CustomerPublicKey } from "./keys.js";
 import {
-  openRelease, openResult, releaseHash, sealRelease, sealResult, signApproval, verifyApproval,
-  type Approval, type Release, type ReleaseRequestParams,
+  assertAccountMemory, assertMeta, createEnvelope, isChoiceMemory, openC, openW, rotateEnvelope, type AccountMemory, type CredentialPlaintext, type Envelope, type EnvelopeMeta,
+} from "./envelope.js";
+import type { HostList } from "./hostList.js";
+import { assertCustomerPublicKey, publicPart, type ChooserKeys, type ChooserPublicKey, type CustomerKeys, type CustomerPublicKey } from "./keys.js";
+import {
+  openAccounts, openRelease, openResult, releaseHash, sealAccounts, sealRelease, sealResult, signApproval, verifyApproval,
+  type AccountsPayload, type Approval, type Release, type ReleaseRequestParams,
 } from "./release.js";
 import { type RuntimeOpts } from "./runtime.js";
 import { isPostQuantumEncKey } from "./suite.js";
@@ -44,6 +46,16 @@ export interface CustomerReleaseInput {
   device?: Record<string, unknown>;
   request?: ReleaseRequestParams;
   rekeyTo?: CustomerPublicKey;
+  /**
+   * Hosted link (08 §7.2): the org's real key, when `keys` is a per-job signer paired with its encPub.
+   * A link that remembers a choice returns its saved login locked to this key. `fields` mode on `link` only.
+   */
+  saveTo?: CustomerPublicKey;
+  /**
+   * Account choice (08 §2.1, §7.2): the worker pauses after sign-in and seals the account list to this key.
+   * Sync or link only, and not together with a non-empty `request.accounts`.
+   */
+  chooser?: ChooserPublicKey;
 }
 
 export interface CustomerReleaseOpts extends RuntimeOpts {
@@ -92,13 +104,17 @@ export async function customerBuildRelease(
       release = {
         v: 1, type: "bl.release", ticketHash: th, mode: "dek", dek: b64u(dek), customer: publicPart(keys),
         ...(ticket.operation === "rekey" ? { rekeyTo: assertCustomerPublicKey(input.rekeyTo) } : {}),
+        ...(input.saveTo ? { saveTo: input.saveTo } : {}),
         ...(input.request ? { request: input.request } : {}),
+        ...(input.chooser ? { chooser: input.chooser } : {}),
       };
     } else {
       release = {
         v: 1, type: "bl.release", ticketHash: th, mode: "fields", fields: input.fields!, customer: publicPart(keys),
         ...(input.device ? { device: input.device } : {}),
+        ...(input.saveTo ? { saveTo: input.saveTo } : {}),
         ...(input.request ? { request: input.request } : {}),
+        ...(input.chooser ? { chooser: input.chooser } : {}),
       };
     }
     const sealedRelease = await sealRelease(release, ticket, opts);
@@ -113,6 +129,28 @@ export async function customerBuildRelease(
 export async function customerBuildOtpRelease(ticket: Ticket, otp: string, opts: RuntimeOpts = {}): Promise<string> {
   const t = assertTicket(ticket);
   return sealRelease({ v: 1, type: "bl.release", ticketHash: ticketHash(t), mode: "otp", otp }, t, opts);
+}
+
+export interface ChoiceReleaseOpts extends RuntimeOpts {
+  /** 08 §7.2: save (true) or forget (false) the choice on the saved login. Absent = no change on sync. */
+  remember?: boolean;
+}
+
+/**
+ * Account choice (08 §2.3, §7.2): the refs the customer picked, sealed to the same ticket like an OTP.
+ * `ticket` is the one already verified by customerBuildRelease.
+ */
+export async function customerBuildChoiceRelease(ticket: Ticket, refs: string[], opts: ChoiceReleaseOpts = {}): Promise<string> {
+  const t = assertTicket(ticket);
+  return sealRelease({
+    v: 1, type: "bl.release", ticketHash: ticketHash(t), mode: "choice", accounts: refs,
+    ...(opts.remember !== undefined ? { remember: opts.remember } : {}),
+  }, t, opts);
+}
+
+/** Open the account list the worker sealed to this job's chooser key (08 §2.2). Strict shape check; jobId must match. */
+export async function customerOpenAccounts(sealed: string, chooser: ChooserKeys, th: string, jobId: string): Promise<AccountsPayload> {
+  return openAccounts(sealed, chooser, th, { jobId });
 }
 
 export async function customerOpenResult(sealedResult: string, keys: CustomerKeys, th: string, jobId: string): Promise<unknown> {
@@ -140,7 +178,11 @@ export interface OpenedRelease {
   plaintext: CredentialPlaintext;
   customer: CustomerPublicKey;
   rekeyTo?: CustomerPublicKey;
+  /** Hosted link (08 §7.2): where a remembered choice's new saved login is locked. Only from inside the sealed release. */
+  saveTo?: CustomerPublicKey;
   request?: ReleaseRequestParams;
+  /** Present when the customer chooses the accounts (08 §2.1). Taken only from inside the sealed release. */
+  chooser?: ChooserPublicKey;
 }
 
 const metaFromTicket = (t: Ticket): EnvelopeMeta =>
@@ -155,7 +197,7 @@ export async function workerOpenRelease(session: WorkerSession, body: WorkerRunB
   const th = ticketHash(ticket);
   if (!body || typeof body.sealedRelease !== "string") fail("release_invalid");
   const release = await openRelease(body.sealedRelease, session.tempPriv, ticket);
-  if (release.mode === "otp") fail("release_invalid");
+  if (release.mode === "otp" || release.mode === "choice") fail("release_invalid");
   const customer = release.customer!;
   verifyApproval(body.approval, body.approvalSig, customer.sigPub, {
     fetchId: ticket.fetchId, ticketHash: th, releaseHash: releaseHash(body.sealedRelease), kid: customer.kid,
@@ -177,7 +219,9 @@ export async function workerOpenRelease(session: WorkerSession, body: WorkerRunB
   return {
     ticket, ticketHash: th, mode: release.mode, plaintext, customer,
     ...(release.rekeyTo ? { rekeyTo: release.rekeyTo } : {}),
+    ...(release.saveTo ? { saveTo: release.saveTo } : {}),
     ...(release.request ? { request: release.request } : {}),
+    ...(release.chooser ? { chooser: release.chooser } : {}),
   };
 }
 
@@ -188,24 +232,72 @@ export async function workerOpenOtp(session: WorkerSession, sealedRelease: strin
 }
 
 /**
+ * Worker: the customer's account choice (mode `choice`) and whether to remember it (08 §7.2).
+ * Checking refs against the list and `max` is the worker's job.
+ */
+export async function workerOpenChoiceRelease(session: WorkerSession, sealedRelease: string): Promise<{ accounts: string[]; remember?: boolean }> {
+  const release = await openRelease(sealedRelease, session.tempPriv, assertTicket(session.ticket));
+  if (release.mode !== "choice") fail("release_invalid");
+  return { accounts: release.accounts!, ...(release.remember !== undefined ? { remember: release.remember } : {}) };
+}
+
+/** Worker: the refs only (0.4.0). */
+export async function workerOpenChoice(session: WorkerSession, sealedRelease: string): Promise<string[]> {
+  return (await workerOpenChoiceRelease(session, sealedRelease)).accounts;
+}
+
+/**
+ * Worker, after sign-in and before reading any transactions: seal the account list to the chooser key
+ * from inside the release, bound to the ticket. jobId comes from the ticket. Fails release_invalid without a chooser.
+ */
+export async function workerSealAccounts(
+  opened: OpenedRelease,
+  payload: Omit<AccountsPayload, "v" | "type" | "jobId">,
+  opts: RuntimeOpts = {},
+): Promise<string> {
+  if (!opened.chooser) fail("release_invalid", "release has no chooser");
+  if (!payload || typeof payload !== "object") fail("format_invalid", "bad accounts payload");
+  return sealAccounts(
+    { v: 1, type: "bl.accounts", jobId: opened.ticket.jobId, choiceExpiresAt: payload.choiceExpiresAt, max: payload.max, accounts: payload.accounts },
+    opened.chooser, opened.ticketHash, opts,
+  );
+}
+
+export interface WorkerOutcome {
+  data: unknown;
+  device?: Record<string, unknown>;
+  /** 08 §7.2: the new memory (choice or pending); null = remove it; undefined = keep what the opened plaintext had. */
+  accounts?: AccountMemory | null;
+}
+
+/**
  * Worker, after the connector ran (or straight away for rekey): seal the result to the customer and,
  * in dek mode, rotate C/W to rekeyTo ?? customer — keys taken only from inside the sealed release.
+ * Rotation keeps the remembered choice unless `outcome.accounts` replaces (object) or clears (null) it.
+ * In fields mode, a `link` whose release names `saveTo` and a new choice memory also returns a version-2 envelope
+ * locked to `saveTo` (08 §7.2: it replaces the client's version-1 envelope, which carries the pending marker).
+ * Otherwise (pending, null, undefined, or no saveTo) none.
  */
 export async function workerFinish(
   opened: OpenedRelease,
-  outcome: { data: unknown; device?: Record<string, unknown> },
+  outcome: WorkerOutcome,
   opts: RuntimeOpts = {},
 ): Promise<{ sealedResult: string; rotated?: Envelope }> {
   const { ticket } = opened;
+  const memory = outcome.accounts == null ? outcome.accounts : assertAccountMemory(outcome.accounts);
   const sealedResult = await sealResult(
     { jobId: ticket.jobId, operation: ticket.operation, data: ticket.operation === "rekey" ? null : outcome.data },
     opened.customer, opened.ticketHash, opts,
   );
-  if (opened.mode !== "dek") return { sealedResult };
-  const plaintext: CredentialPlaintext = {
-    v: 1, fields: opened.plaintext.fields,
-    ...((outcome.device ?? opened.plaintext.device) ? { device: outcome.device ?? opened.plaintext.device } : {}),
-  };
+  const device = outcome.device ?? opened.plaintext.device;
+  if (opened.mode !== "dek") {
+    if (ticket.operation !== "link" || ticket.profileId === null || !opened.saveTo || !isChoiceMemory(memory)) return { sealedResult };
+    const plaintext: CredentialPlaintext = { v: 2, fields: opened.plaintext.fields, ...(device ? { device } : {}), accounts: memory };
+    const meta = assertMeta({ orgId: ticket.orgId, profileId: ticket.profileId, bankId: ticket.bankId, credentialVersion: 2 });
+    return { sealedResult, rotated: await createEnvelope(plaintext, meta, opened.saveTo, opts) };
+  }
+  const accounts = memory === undefined ? opened.plaintext.accounts : memory ?? undefined;
+  const plaintext: CredentialPlaintext = { v: accounts ? 2 : 1, fields: opened.plaintext.fields, ...(device ? { device } : {}), ...(accounts ? { accounts } : {}) };
   const rotated = await rotateEnvelope(plaintext, metaFromTicket(ticket), opened.rekeyTo ?? opened.customer, opts);
   return { sealedResult, rotated };
 }

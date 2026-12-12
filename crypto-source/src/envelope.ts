@@ -3,16 +3,52 @@ import { b64u, b64uDecode, concatBytes, compact, fromUtf8, signingBytes, utf8 } 
 import { fail } from "./errors.js";
 import { hpkeOpen, hpkeSeal } from "./hpke.js";
 import { assertCustomerPublicKey, type CustomerKeys, type CustomerPublicKey } from "./keys.js";
-import { defaultRng, type RuntimeOpts } from "./runtime.js";
+import { defaultRng, isTimestamp, type RuntimeOpts } from "./runtime.js";
 
 export const ENVELOPE_FORMAT = "ceremony-v1";
 export const PAD_BUCKETS = [512, 2048, 8192, 32768] as const;
 
-/** What is inside C (contract 00 §5). */
+/**
+ * What is inside C (contract 00 §5, 08 §7.1). `v` is 2 exactly when `accounts` is present, so a worker older than
+ * 0.5.0 (which accepts only v 1) fails on a login with a memory instead of dropping it. Writers derive `v`
+ * from `accounts`; readers require it to match.
+ */
 export interface CredentialPlaintext {
-  v: 1;
+  v: 1 | 2;
   fields: Record<string, string>;
   device?: Record<string, unknown>;
+  /** Remembered account choice (08 §7.1). Locked inside C with the credentials; BankLink never sees it. */
+  accounts?: AccountMemory;
+}
+
+/** 08 §7.1: a choice, or a pending marker ("a choice is owed"). */
+export type AccountMemory = ChoiceMemory | PendingMemory;
+
+/** Which accounts the customer chose on this saved login, and which were offered then. */
+export interface ChoiceMemory {
+  v: 1;
+  /** When the customer chose. */
+  at: string;
+  /** 1–50, every one also in `offered`. */
+  chosen: MemoryAccount[];
+  /** 1–50: every account listed on the login (every profile) when the customer chose. */
+  offered: MemoryAccount[];
+}
+
+/** Written by a client into a saved login it creates with a chooser: nothing is read until the customer chooses. */
+export interface PendingMemory {
+  v: 1;
+  pending: true;
+}
+
+export const isPendingMemory = (m: AccountMemory | null | undefined): m is PendingMemory => !!m && "pending" in m && m.pending === true;
+export const isChoiceMemory = (m: AccountMemory | null | undefined): m is ChoiceMemory => !!m && !isPendingMemory(m);
+
+export interface MemoryAccount {
+  /** 4–40 chars with at least 4 digits (the bank's own formatting). */
+  number: string;
+  /** ≤ 120 chars, only when the login has several profiles. */
+  profile?: string;
 }
 
 /** AAD metadata for C. credentialVersion starts at 1. */
@@ -42,12 +78,64 @@ export function assertFields(fields: unknown): Record<string, string> {
   return fields as Record<string, string>;
 }
 
+export const MAX_MEMORY_ACCOUNTS = 50;
+
+/**
+ * 08 §7.1 matching key: the number's digits and the profile. null when the number has fewer than 4 digits:
+ * such an account can't be remembered and always counts as new.
+ */
+export function memoryKey(number: string, profile?: string): string | null {
+  const digits = number.replace(/\D/g, "");
+  return digits.length < 4 ? null : `${digits}\u0000${profile ?? ""}`;
+}
+
+const isPlainObject = (o: unknown): o is Record<string, unknown> => !!o && typeof o === "object" && !Array.isArray(o);
+const onlyKeys = (o: Record<string, unknown>, keys: readonly string[]) => Object.keys(o).every((k) => keys.includes(k));
+
+function assertMemoryList(a: unknown): { list: MemoryAccount[]; keys: Set<string> } {
+  if (!Array.isArray(a) || a.length < 1 || a.length > MAX_MEMORY_ACCOUNTS) fail("format_invalid", "bad account memory");
+  const keys = new Set<string>();
+  const list = a.map((e): MemoryAccount => {
+    if (!isPlainObject(e) || !onlyKeys(e, ["number", "profile"]) || typeof e.number !== "string" || e.number.length < 4 || e.number.length > 40
+      || (e.profile !== undefined && (typeof e.profile !== "string" || e.profile.length > 120))) fail("format_invalid", "bad account memory");
+    const key = memoryKey(e.number, e.profile as string | undefined);
+    if (key === null || keys.has(key)) fail("format_invalid", "bad account memory");
+    keys.add(key);
+    return compact({ number: e.number, profile: e.profile as string | undefined });
+  });
+  return { list, keys };
+}
+
+/**
+ * Strict (08 §7.1): exactly `{ v: 1, pending: true }`, or a choice with no other keys at any level, limits,
+ * unique keys and chosen ⊆ offered. Returns a clean copy.
+ */
+export function assertAccountMemory(m: unknown): AccountMemory {
+  if (isPlainObject(m) && "pending" in m) {
+    if (!onlyKeys(m, ["v", "pending"]) || m.v !== 1 || m.pending !== true) fail("format_invalid", "bad account memory");
+    return { v: 1, pending: true };
+  }
+  if (!isPlainObject(m) || !onlyKeys(m, ["v", "at", "chosen", "offered"]) || m.v !== 1 || !isTimestamp(m.at)) fail("format_invalid", "bad account memory");
+  const chosen = assertMemoryList(m.chosen);
+  const offered = assertMemoryList(m.offered);
+  for (const k of chosen.keys) if (!offered.keys.has(k)) fail("format_invalid", "bad account memory");
+  return { v: 1, at: m.at, chosen: chosen.list, offered: offered.list };
+}
+
+/** Reader's check: v 1 without `accounts`, v 2 with it. Other unknown keys are still dropped (as before 0.5.0). */
 export function assertPlaintext(p: unknown): CredentialPlaintext {
   const x = p as CredentialPlaintext;
-  if (!x || x.v !== 1) fail("format_invalid", "bad credential plaintext");
+  if (!x || (x.v !== 1 && x.v !== 2) || (x.v === 2) !== (x.accounts !== undefined)) fail("format_invalid", "bad credential plaintext");
   assertFields(x.fields);
   if (x.device !== undefined && (typeof x.device !== "object" || x.device === null || Array.isArray(x.device))) fail("format_invalid", "bad device state");
-  return compact({ v: 1 as const, fields: x.fields, device: x.device });
+  const accounts = x.accounts === undefined ? undefined : assertAccountMemory(x.accounts);
+  return compact({ v: x.v, fields: x.fields, device: x.device, accounts });
+}
+
+/** Writer's view: the version follows from `accounts` (08 §7.1), whatever `v` the caller passed (1 or 2). */
+function plaintextToWrite(p: CredentialPlaintext): CredentialPlaintext {
+  if (!p || typeof p !== "object" || (p.v !== 1 && p.v !== 2)) fail("format_invalid", "bad credential plaintext");
+  return assertPlaintext({ ...p, v: p.accounts === undefined ? 1 : 2 });
 }
 
 export function assertMeta(m: EnvelopeMeta): EnvelopeMeta {
@@ -87,7 +175,7 @@ const wAad = (kid: string, meta: EnvelopeMeta) =>
 export function encryptC(plaintext: CredentialPlaintext, dek: Uint8Array, meta: EnvelopeMeta, opts: RuntimeOpts = {}): string {
   if (dek.length !== 32) fail("format_invalid", "dek must be 32 bytes");
   // Plain JSON (not JCS): device state may hold floats such as cookie expiry times, and nobody signs this.
-  const padded = padPlaintext(utf8(JSON.stringify(assertPlaintext(plaintext))));
+  const padded = padPlaintext(utf8(JSON.stringify(plaintextToWrite(plaintext))));
   const nonce = (opts.rng ?? defaultRng)(12);
   const ct = gcm(dek, nonce, cAad(meta)).encrypt(padded);
   padded.fill(0);

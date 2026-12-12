@@ -150,6 +150,26 @@ export function generateWorkerTempKeyPair(opts: RuntimeOpts & { classical?: bool
   return opts.classical ? generateX25519KeyPair(opts) : generateXWingKeyPair(opts);
 }
 
+// ── chooser keys (08 §2.2) ───────────────────────────────────────────────────
+
+/** Public half of a per-job chooser key. It travels inside the sealed release (`release.chooser`). */
+export interface ChooserPublicKey {
+  encPub: string;
+}
+
+export interface ChooserKeys extends ChooserPublicKey {
+  encPriv: Uint8Array;
+}
+
+/**
+ * Throwaway key the chooser (hosted widget or integrator) makes for one job, so the worker can seal the
+ * account list to it. Post-quantum (X-Wing) unless `postQuantum: false`. Wipe `encPriv` after the choice.
+ */
+export function generateChooserKeys(opts: RuntimeOpts & { postQuantum?: boolean } = {}): ChooserKeys {
+  const kp = opts.postQuantum === false ? generateX25519KeyPair(opts) : generateXWingKeyPair(opts);
+  return { encPub: kp.publicKey, encPriv: kp.privateKey };
+}
+
 /** Composite Ed25519 + ML-DSA-65 signing key pair (worker hosts, roots). Private key: 64 bytes (two seeds). */
 export function generateHybridSigningKeyPair(opts: RuntimeOpts = {}): Ed25519KeyPair {
   const privateKey = (opts.rng ?? defaultRng)(HYBRID_SIG_PRIVATE_KEY_LENGTH);

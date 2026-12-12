@@ -17,7 +17,15 @@ export class OnlineBankingDisabledError extends BankLoginFailedError { construct
 /** The bank asked for approval in its app (e.g. Standard Bank) and the customer didn't give it in time. */
 export class ApprovalNotGivenError extends CeremonyError { constructor(){ super('approval_not_given'); } }
 export class JobExpiredError extends CeremonyError { constructor(){ super('job_expired'); } }
-const safeCodes = new Set(['unauthorized','forbidden','key_exists','profile_exists','profile_not_found','job_not_found','job_exists','approval_invalid','worker_busy','payload_too_large','rotation_incomplete','rotation_conflict','invalid_request','not_found','bank_unavailable','otp_invalid','decrypt_failed','release_invalid','worker_session_lost','rate_limited','ip_not_allowed','test_key_not_supported','org_not_verified','request_not_completed','result_unavailable','customer_key_required','customer_key_not_found','customer_key_not_active','request_unavailable','sandbox_limit']);
+/**
+ * The saved login's remembered account choice no longer matches the login (accounts were closed or
+ * replaced, or a choice is still owed) and nobody was there to choose again, so nothing was read.
+ * To recover, run `profiles.verify(id, { onAccountChoice })` (a link always saves the choice), or a
+ * sync whose `onAccountChoice` returns `{ accounts, remember: true }`. Returning plain refs doesn't
+ * fix it: the saved choice (or pending marker) stays.
+ */
+export class ChoiceRequiredError extends CeremonyError { constructor(){ super('choice_required'); } }
+const safeCodes = new Set(['unauthorized','forbidden','key_exists','profile_exists','profile_not_found','job_not_found','job_exists','approval_invalid','worker_busy','payload_too_large','rotation_incomplete','rotation_conflict','invalid_request','not_found','bank_unavailable','otp_invalid','decrypt_failed','release_invalid','worker_session_lost','rate_limited','ip_not_allowed','test_key_not_supported','org_not_verified','request_not_completed','result_unavailable','customer_key_required','customer_key_not_found','customer_key_not_active','request_unavailable','sandbox_limit','choice_invalid','choice_expired','rotation_blocked_by_browser_logins']);
 function error(code: unknown, status=0): CeremonyError {
   if(code==='key_required') return new KeyRequiredError();
   if(code==='kid_mismatch') return new KeyMismatchError();
@@ -25,6 +33,7 @@ function error(code: unknown, status=0): CeremonyError {
   if(code==='bank_login_failed') return new BankLoginFailedError();
   if(code==='online_banking_disabled') return new OnlineBankingDisabledError();
   if(code==='approval_not_given') return new ApprovalNotGivenError();
+  if(code==='choice_required') return new ChoiceRequiredError();
   return new CeremonyError(typeof code==='string'&&safeCodes.has(code)?code:'api_error',status);
 }
 export interface VersionCache { read(): Promise<number>; write(version: number): Promise<void> }
@@ -43,7 +52,7 @@ export const isTestKey = (apiKey: string) => apiKey.startsWith('sk_test_');
  * other login: the sandbox keys are public, so a real login must never be sealed to them.
  */
 export const SANDBOX_USERNAMES: ReadonlySet<string> = new Set([
-  'user_good', 'user_many', 'user_bad', 'user_locked', 'user_banking_off', 'user_approve', 'user_noapprove', 'user_qr_retry', 'user_noscan', 'user_otp', 'user_unavailable',
+  'user_good', 'user_many', 'user_single', 'user_profiles', 'user_bad', 'user_locked', 'user_banking_off', 'user_approve', 'user_noapprove', 'user_qr_retry', 'user_noscan', 'user_otp', 'user_unavailable',
 ]);
 /**
  * With a test key, the customer key comes from the seed through this HKDF label, not from the seed
@@ -101,7 +110,21 @@ export interface V2Options {
   postQuantum?: boolean;
 }
 export interface ProfileMetadata { kid:string; id:string; bankId:string; nickname:string|null; credentialVersion:number; createdAt:string }
-export interface Bank { bankId:string; needsOtpEveryLogin:boolean; fields:{name:string;label:string;secret:boolean}[] }
+export interface Bank { bankId:string; needsOtpEveryLogin:boolean; fields:{name:string;label:string;secret:boolean}[];
+  /** The bank can list the accounts on a login and read only the ones the customer picks. See `onAccountChoice`. */
+  accountChoice?:boolean;
+  /** The bank remembers the chosen accounts with a saved login. Only then does a link (`profiles.create` / `verify`) send a chooser. */
+  rememberedChoice?:boolean }
+/** One account on the login, as the worker lists it. `number` is the bank's full formatting; mask it before showing it. `ref` is what you return from `onAccountChoice`. */
+export type ChoiceAccount = c.ChoiceAccount;
+/**
+ * What `onAccountChoice` returns: the `ref`s to read, or `{ accounts, remember }`. `remember: true`
+ * saves this choice as the saved login's scope, so later fetches read only those accounts, with or
+ * without the customer present. `false` or absent means this fetch only: a choice already saved is
+ * kept. On a link (`profiles.create` / `verify`) the choice is always saved. One-off fetches
+ * (`syncOnce`) have no saved login and remember nothing.
+ */
+export type AccountChoice = string[] | { accounts: string[]; remember?: boolean };
 /**
  * Where a bank job is, for a progress display. Sent when the stage changes (and again when an
  * approval deadline moves). `awaiting_approval` means: approve the sign-in in the bank's app before
@@ -114,10 +137,30 @@ export type JobStatus =
   | { stage: 'awaiting_qr_scan'; image: string; expiresAt: string; attempt: number }
   | { stage: 'qr_expired'; retryUntil: string; requestRetry: () => Promise<void> }
   | { stage: 'awaiting_otp' }
+  | { stage: 'awaiting_account_choice'; expiresAt: string }
   | { stage: 'fetching' }
   | { stage: 'decrypting' };
 export interface JobOptions extends c.ReleaseRequestParams {
-  onOtp?: () => Promise<string>; signal?: AbortSignal; timeoutMs?: number;
+  onOtp?: () => Promise<string>;
+  /**
+   * Let the customer choose which accounts are read. Used by `sync` and `syncOnce` when the bank lists
+   * `accountChoice: true` in `banks.list()`, and by `profiles.create` and `profiles.verify` when it lists
+   * `rememberedChoice: true` (otherwise a link behaves as without the option). The SDK makes a throwaway
+   * key for the job, and the worker pauses after sign-in and sends the account list sealed to it. Only
+   * this process can open it. Return the `ref`s to read (at least one, no more than `ctx.max` when set,
+   * and none that weren't listed) before `ctx.expiresAt`, or the job fails `choice_expired`. A bad
+   * answer fails `choice_invalid`. Return `{ accounts, remember: true }` to save the choice as the saved
+   * login's scope; `false` or absent means this fetch only and a saved choice is kept. On a link the
+   * choice is always saved. Accounts already in the saved choice carry `remembered: true`, so you can
+   * pre-tick them. The worker may skip the question (one account, or the saved choice still matches),
+   * so the callback isn't always called. Not allowed together with `accounts`. For a bank without the
+   * matching flag, no chooser is sent and the fetch reads every account as it does without this option.
+   * Without the option, no chooser is sent either: a saved login with a remembered choice then reads
+   * only those accounts, or fails `choice_required` (`ChoiceRequiredError`) if none of them is left or
+   * a choice is still owed.
+   */
+  onAccountChoice?: (accounts: ChoiceAccount[], ctx: { max?: number; expiresAt: string }) => Promise<AccountChoice>;
+  signal?: AbortSignal; timeoutMs?: number;
   /** Progress events. Errors thrown here are ignored. */
   onStatus?: (status: JobStatus) => void;
 }
@@ -130,10 +173,13 @@ export interface V2HostedRequestInput {
   /** Fix the bank; otherwise the customer picks one. */
   bankId?: string;
   /**
-   * Bind the link to a registered customer key (`ck_…`). Omit to use the active key. Passing it is the
-   * strongest binding: the returned `url` then names this key even if the API answered otherwise.
+   * Bind the link to a registered customer key (`ck_…`): any active key of the workspace. Omitted, the
+   * client sends its own configured key's id (or, with no key configured, the API uses its default key).
+   * The returned `url` names this key even if the API answered otherwise.
    */
   customerKeyId?: string;
+  /** Saved links fetch transactions in the same sign-in by default. Set false for setup only. */
+  fetchTransactions?: boolean;
   /** Transactions from/to (YYYY-MM-DD), sealed into the fetch like `sync`'s fromDate/toDate. */
   dateFrom?: string; dateTo?: string;
   expiresAt?: string;
@@ -152,6 +198,8 @@ export interface V2HostedRequest {
    */
   url:string;
   dateRange:{dateFrom?:string;dateTo?:string}; redirectUrl:string|null; webhookUrl:string|null;
+  /** True when a saved link reads transactions during the first sign-in. Older links omit it. */
+  fetchTransactions?: true;
   /** Once completed: the saved profile (link requests), and the job whose result `result()` opens. */
   profileId:string|null; jobId:string|null;
   /** Why the customer's last attempt failed, e.g. bank_login_failed. The request stays open for a retry. */
@@ -215,9 +263,9 @@ export class BanklinkV2 {
     catch(e) { if(e instanceof KeyRequiredError) throw e; throw new KeyMismatchError(); }
   }
   /** 429 means the request was refused before it was handled, so it is safe to resend (even a POST). */
-  private async http(path:string, method='GET', body?:unknown, signal?:AbortSignal):Promise<any> {
+  private async http(path:string, method='GET', body?:unknown, signal?:AbortSignal, headers?:Record<string,string>):Promise<any> {
     for(let attempt=0;;attempt++) {
-      try { return await this.request(path,method,body,signal); }
+      try { return await this.request(path,method,body,signal,headers); }
       catch(e) {
         if(!(e instanceof CeremonyError)||e.code!=='rate_limited'||attempt>=4) throw e;
         // A long Retry-After (e.g. the per-profile bank-login limit) won't clear in time: fail now, with retryAfterMs set.
@@ -228,10 +276,10 @@ export class BanklinkV2 {
       }
     }
   }
-  private async request(path:string, method:string, body?:unknown, signal?:AbortSignal):Promise<any> {
+  private async request(path:string, method:string, body?:unknown, signal?:AbortSignal, headers?:Record<string,string>):Promise<any> {
     const timeout=AbortSignal.timeout(this.options.requestTimeoutMs??10000);
     try {
-      const response=await (this.options.fetch??fetch)(this.base+path,{method,redirect:'error',headers:{Authorization:`Bearer ${this.options.apiKey}`,'Content-Type':'application/json','Banklink-PQ':'1'},body:body===undefined?undefined:JSON.stringify(body),signal:signal?AbortSignal.any([signal,timeout]):timeout});
+      const response=await (this.options.fetch??fetch)(this.base+path,{method,redirect:'error',headers:{...headers,Authorization:`Bearer ${this.options.apiKey}`,'Content-Type':'application/json','Banklink-PQ':'1'},body:body===undefined?undefined:JSON.stringify(body),signal:signal?AbortSignal.any([signal,timeout]):timeout});
       // Read under the same deadline, with a hard response bound.
       const reader=response.body?.getReader(); let size=0; const chunks:Uint8Array[]=[];
       if(reader) { for(;;) { const {done,value}=await reader.read(); if(done) break; size+=value.length; if(size>3*1024*1024){await reader.cancel();throw new CeremonyError('response_too_large');} chunks.push(value); } }
@@ -288,11 +336,13 @@ export class BanklinkV2 {
       if(current.kid!==next.kid) {
         if(current.kid!==old.kid)throw new KeyMismatchError();
         const pending=await this.keys.pending();if(pending&&pending.kid!==next.kid)throw new KeyMismatchError();
-        if(!pending)await this.http('/keys/rotate','POST',c.signKeyRegistration(next,current.orgId),opts.signal);
+        // Scope "own": this client re-wraps only its own key's profiles, so the API lets it rotate in a
+        // workspace whose dashboard browsers hold logins on other keys.
+        if(!pending)await this.http('/keys/rotate','POST',c.signKeyRegistration(next,current.orgId),opts.signal,{'Banklink-Rotate-Scope':'own'});
         for(const p of await this.profiles.list()) {
-          // Skip profiles already on the target after a partial rotation.
-          if(p.kid===next.kid)continue;
-          if(p.kid!==old.kid)throw new KeyMismatchError();
+          // Only this key's profiles move. Skip those already on the target after a partial rotation, and
+          // those locked to the workspace's other keys (a member's browser key, another API key): they stay.
+          if(p.kid!==old.kid)continue;
           const env=await this.http(`/profiles/${segment(p.id)}/envelope`,'GET',undefined,opts.signal);
           if(env.profileId!==p.id||env.kid!==old.kid||env.bankId!==p.bankId||!Number.isSafeInteger(env.credentialVersion))throw new TicketInvalidError();
           let out;
@@ -303,7 +353,7 @@ export class BanklinkV2 {
         result=await this.http('/keys/rotate/complete','POST',{},opts.signal);
       }
       this.seed=newSeed;
-      if(opts.rollDataKeys) for(const p of await this.profiles.list()) await this.profiles.verify(p.id,opts);
+      if(opts.rollDataKeys) for(const p of await this.profiles.list()) if(p.kid===next.kid) await this.profiles.verify(p.id,opts);
       return result;
     },
     /**
@@ -344,20 +394,58 @@ export class BanklinkV2 {
       throw new HostedUrlInvalidError();
     u.hash=''; return u;
   }
+  /**
+   * The key ids the configured seed can have: its suite's first, then the other suite's (a key registered
+   * before post-quantum was the default). Empty without a configured key.
+   */
+  private async ownKids():Promise<string[]> {
+    const kids:string[]=[];
+    for(const suite of (this.suite===2?[2,1]:[1,2]) as c.CustomerKeySuite[]) {
+      let k:c.CustomerKeys;
+      try{k=await this.local(undefined,undefined,suite);}catch(e){if(e instanceof KeyRequiredError)return [];throw e;}
+      kids.push(k.kid);k.encPriv.fill(0);k.sigPriv.fill(0);
+    }
+    return kids;
+  }
+  /**
+   * Creates a hosted request locked to `customerKeyId`, or else to this client's own key: a workspace may
+   * hold several keys, and the API's default isn't necessarily this one. A seed registered under neither
+   * suite's key id is not one of the workspace's keys (KeyMismatchError, nothing created).
+   */
+  private async createHosted(path:'link-requests'|'access-requests', input:V2HostedRequestInput):Promise<[V2HostedRequest,V2HostedRequestInput]> {
+    if(input.customerKeyId!==undefined) return [await this.http(`/${path}`,'POST',input),input];
+    const kids=await this.ownKids();
+    if(!kids.length) return [await this.http(`/${path}`,'POST',input),input];
+    for(const kid of kids) {
+      const named={...input,customerKeyId:kid};
+      try{return [await this.http(`/${path}`,'POST',named),named];}
+      catch(e){if(!(e instanceof CeremonyError&&e.code==='customer_key_not_found'))throw e;}
+    }
+    throw new KeyMismatchError();
+  }
   private hostedRequests(path:'link-requests'|'access-requests') {
     const kind=path==='link-requests'?'link':'access';
     return {
-      create:async(input:V2HostedRequestInput):Promise<V2HostedRequest>=>{
-        const r:V2HostedRequest=await this.http(`/${path}`,'POST',input);
+      create:async(given:V2HostedRequestInput):Promise<V2HostedRequest>=>{
+        // Older clients cannot open a sync ticket for a saved link. Request it explicitly so that
+        // callers still using those versions keep their original account-list contract.
+        const requested = kind === 'link' ? { ...given, fetchTransactions: given.fetchTransactions === undefined ? true : given.fetchTransactions } : given;
+        const [r,input]=await this.createHosted(path,requested);
         // A link this client can't vouch for is revoked rather than handed out.
-        try{return await this.bindHosted(r,kind,{expected:input.customerKeyId});}
-        catch(e){await this.http(`/${path}/${segment(r.id)}`,'DELETE').catch(()=>{});throw e;}
+        try {
+          const bound = await this.bindHosted(r,kind,{expected:input.customerKeyId});
+          // Do not hand out a setup-only link when a fetch was requested, or silently add a charge.
+          if (kind === 'link' && (bound.fetchTransactions === true) !== input.fetchTransactions) {
+            throw new CeremonyError('hosted_fetch_mismatch');
+          }
+          return bound;
+        } catch(e){await this.http(`/${path}/${segment(r.id)}`,'DELETE').catch(()=>{});throw e;}
       },
       get:async(id:string):Promise<V2HostedRequest>=>this.bindHosted(await this.http(`/${path}/${segment(id)}`),kind),
       revoke:async(id:string)=>{await this.http(`/${path}/${segment(id)}`,'DELETE');},
       /**
-       * The completed request's result, opened with your key: the account list for a link request,
-       * the transactions for an access request. One collection only, within 24 hours of completion.
+       * Open the first fetch, or the account list for setup-only links, with your own key.
+       * One collection only, within 24 hours of completion.
        */
       result:async(id:string):Promise<{jobId:string;profileId:string|null;bankId:string;data:unknown}>=>{
         const r:V2HostedRequest=await this.hostedRequests(path).get(id);
@@ -367,11 +455,13 @@ export class BanklinkV2 {
         const keys = await this.local(undefined, r.customerKeyId ?? (await this.keys.current()).kid);
         const orgId = await this.org();
         const hosts = await this.hosts(AbortSignal.timeout(this.options.requestTimeoutMs ?? 10000));
-        const state=await this.http(`/jobs/${segment(r.jobId)}`);
+        const syncLink = r.kind === 'link' && r.fetchTransactions === true;
+        const state=await this.http(`/jobs/${segment(r.jobId)}`,'GET',undefined,undefined,
+          syncLink ? { 'Banklink-Hosted-Result': 'sync' } : undefined);
         if(state.jobId!==r.jobId||state.status!=='completed'||!state.sealedResult||!state.ticket)throw new CeremonyError('result_unavailable');
         try{
           // The customer's browser checked this ticket when the job ran; check it again here, as at its issue time.
-          const t=c.verifyTicket(state.ticket,state.ticketSig,hosts,{orgId,profileId:r.profileId,bankId:state.ticket.bankId,operation:r.kind==='link'?'link':'sync',releaseMode:'fields',credentialVersion:null},
+          const t=c.verifyTicket(state.ticket,state.ticketSig,hosts,{orgId,profileId:r.profileId,bankId:state.ticket.bankId,operation:r.kind==='link' && !syncLink?'link':'sync',releaseMode:'fields',credentialVersion:null},
             {now:()=>new Date(Date.parse(state.ticket.issuedAt))});
           if(t.jobId!==r.jobId||(r.bankId&&t.bankId!==r.bankId))throw new TicketInvalidError();
           return {jobId:r.jobId,profileId:r.profileId,bankId:t.bankId,data:await c.customerOpenResult(state.sealedResult,keys,c.ticketHash(t),r.jobId)};
@@ -379,7 +469,7 @@ export class BanklinkV2 {
       },
     };
   }
-  /** Hosted links that save a profile: the customer signs in on link.banklink.co.za; you sync the profile later. */
+  /** Hosted links save a profile and fetch in one sign-in. Use sync only for subsequent refreshes. */
   readonly linkRequests=this.hostedRequests('link-requests');
   /** Hosted one-off fetches: nothing is saved; collect the transactions with `result()`. */
   readonly accessRequests=this.hostedRequests('access-requests');
@@ -389,11 +479,13 @@ export class BanklinkV2 {
     create:async(input:CreateOptions):Promise<{id:string;bankId:string;data:unknown}>=>{
       input={...input,fields:this.sendable(input.fields)};
       const info=await this.keys.current(),keys=await this.local(undefined,info.kid),id=randomUUID();
-      const envelope=await c.createEnvelope({v:1,fields:input.fields},{orgId:info.orgId,profileId:id,bankId:input.bank,credentialVersion:1},keys);
       let data;
       try{
+        // A choice is owed on a link with a chooser: mark the first envelope so a replay of it never reads everything (08 §7.1).
+        const pending=await this.wantsChooser(input.bank,'link',input,input.signal);
+        const envelope=await c.createEnvelope(pending?{v:2,fields:input.fields,accounts:{v:1,pending:true}}:{v:1,fields:input.fields},{orgId:info.orgId,profileId:id,bankId:input.bank,credentialVersion:1},keys);
         const req=await this.http('/profiles','POST',{profileId:id,bankId:input.bank,...(input.nickname?{nickname:input.nickname}:{}),envelope},input.signal);
-        data=await this.execute(req,keys,info.orgId,{profileId:id,bankId:input.bank,operation:'link',version:1},input);
+        data=await this.execute(req,keys,info.orgId,{profileId:id,bankId:input.bank,operation:'link',version:1},input,undefined,undefined,false,pending);
       }catch(e){
         // The first link never succeeded: drop the profile so a wrong password isn't kept. Best effort.
         try{await this.http(`/profiles/${segment(id)}`,'DELETE');}catch{}
@@ -418,13 +510,20 @@ export class BanklinkV2 {
   };
   /** With a test key, only the synthetic sandbox fields (sandboxFields) are ever sealed; live keys send what they're given. */
   private sendable(fields:Record<string,string>) { return isTestKey(this.options.apiKey)?sandboxFields(fields):fields; }
+  /** Whether to send a chooser: a sync needs the bank's `accountChoice`, a link its `rememberedChoice`. */
+  private async wantsChooser(bankId:string,operation:c.Operation,opts:JobOptions,signal?:AbortSignal):Promise<boolean> {
+    if(!opts.onAccountChoice||(operation!=='sync'&&operation!=='link'))return false;
+    if(opts.accounts?.length)throw new CeremonyError('invalid_options');
+    const banks:Bank[]=await this.http('/banks','GET',undefined,signal),b=banks.find(x=>x.bankId===bankId);
+    return operation==='sync'?b?.accountChoice===true:b?.rememberedChoice===true;
+  }
   private async saved(id:string,operation:'link'|'sync',opts:JobOptions) {
     const info=await this.keys.current(),keys=await this.local(undefined,info.kid),p:ProfileMetadata=await this.http(`/profiles/${segment(id)}`);
     if(p.id!==id)throw new TicketInvalidError();
     const req=await this.http(`/profiles/${segment(id)}/${operation==='link'?'verify':'sync'}`,'POST',{},opts.signal);
     return this.execute(req,keys,info.orgId,{profileId:id,bankId:p.bankId,operation,version:p.credentialVersion},opts);
   }
-  private async execute(req:c.ReleaseRequest,keys:c.CustomerKeys,orgId:string,expect:{profileId:string|null;bankId:string;operation:c.Operation;version:number|null},opts:JobOptions,fields?:Record<string,string>,rekeyTo?:c.CustomerPublicKey,oneOffKey=false):Promise<unknown> {
+  private async execute(req:c.ReleaseRequest,keys:c.CustomerKeys,orgId:string,expect:{profileId:string|null;bankId:string;operation:c.Operation;version:number|null},opts:JobOptions,fields?:Record<string,string>,rekeyTo?:c.CustomerPublicKey,oneOffKey=false,decided?:boolean):Promise<unknown> {
     let last='';
     const status=(s:JobStatus)=>{const k=JSON.stringify(s);if(k===last)return;last=k;try{opts.onStatus?.(s);}catch{/* a display bug never breaks a job */}};
     const deadline=AbortSignal.timeout(opts.timeoutMs??this.options.timeoutMs??240000),signal=opts.signal?AbortSignal.any([opts.signal,deadline]):deadline;
@@ -439,17 +538,23 @@ export class BanklinkV2 {
       try{return await Promise.race([aborted,Promise.resolve().then(()=>{check();return fn();})]);}
       finally{signal.removeEventListener('abort',abort);}
     };
+    let chooser:c.ChooserKeys|undefined;
     try {
-      status({stage:'preparing'});check();const hosts=await this.hosts(signal);let built;
+      status({stage:'preparing'});check();
+      if(opts.onAccountChoice&&(expect.operation==='sync'||expect.operation==='link')) {
+        // `decided`: the caller already settled it (create's pending marker must agree with the chooser).
+        if(decided??await this.wantsChooser(expect.bankId,expect.operation,opts,signal))chooser=c.generateChooserKeys({postQuantum:this.options.postQuantum!==false});
+      }
+      const hosts=await this.hosts(signal);let built;
       try {
         if(req.profile?.id!==expect.profileId||req.profile?.bankId!==expect.bankId||req.operation!==expect.operation||req.releaseMode!==(fields?'fields':'dek')||req.credential?.credentialVersion!==(expect.version??undefined)||req.expiresAt!==req.ticket.expiresAt)throw new TicketInvalidError();
-        built=await c.customerBuildRelease(req,keys,{orgId,expect,fields,rekeyTo,request:expect.operation==='rekey'?undefined:{...(opts.accounts?{accounts:opts.accounts}:{}),...(opts.fromDate?{fromDate:opts.fromDate}:{}),...(opts.toDate?{toDate:opts.toDate}:{})}},{hosts,requirePostQuantum:this.options.postQuantum!==false});
+        built=await c.customerBuildRelease(req,keys,{orgId,expect,fields,rekeyTo,...(chooser?{chooser:{encPub:chooser.encPub}}:{}),request:expect.operation==='rekey'?undefined:{...(opts.accounts?{accounts:opts.accounts}:{}),...(opts.fromDate?{fromDate:opts.fromDate}:{}),...(opts.toDate?{toDate:opts.toDate}:{})}},{hosts,requirePostQuantum:this.options.postQuantum!==false});
       }catch{throw new TicketInvalidError();}
       // A throwaway key isn't registered, so the API checks the approval against the key sent here.
       await this.http(`/jobs/${segment(req.jobId)}/release`,'POST',oneOffKey?{...built.response,customer:c.publicPart(keys)}:built.response,signal);
       status({stage:'signing_in'});
       // Poll fast at first, then back off to 2 s so long jobs stay well inside API rate limits.
-      let otpCount=0,poll=this.options.pollIntervalMs??250;const maxPoll=Math.max(poll,2000);
+      let otpCount=0,chosen=false,poll=this.options.pollIntervalMs??250;const maxPoll=Math.max(poll,2000);
       for(;;) {
         check();if(Date.parse(built.ticket.expiresAt)<=Date.now())throw new JobExpiredError();
         // Collection is destructive: use this exact response, never poll a completed job again.
@@ -462,6 +567,25 @@ export class BanklinkV2 {
           if(!opts.onOtp)throw new OtpRequiredError();if(++otpCount>3)throw new CeremonyError('otp_limit');
           const otp=await bounded(opts.onOtp);check();const sealedRelease=await c.customerBuildOtpRelease(built.ticket,otp);
           await this.http(`/jobs/${segment(req.jobId)}/otp`,'POST',{sealedRelease},signal);
+        } else if(state.status==='awaiting_account_choice'&&chooser&&opts.onAccountChoice) {
+          // The POST is answered 202 and the job may still read as waiting for a poll or two: choose once.
+          if(!chosen) {
+            let list;try{list=await c.customerOpenAccounts(state.sealedAccounts,chooser,built.ticketHash,req.jobId);}catch{throw new TicketInvalidError();}
+            const expiresAt=list.choiceExpiresAt;status({stage:'awaiting_account_choice',expiresAt});
+            const left=Date.parse(expiresAt)-Date.now();if(!(left>0))throw new CeremonyError('choice_expired');
+            let timer:ReturnType<typeof setTimeout>|undefined;
+            const answer=await Promise.race([bounded(()=>opts.onAccountChoice!(list.accounts.map(a=>({...a})),{...(list.max!==undefined?{max:list.max}:{}),expiresAt})),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new CeremonyError('choice_expired')),left);})]).finally(()=>clearTimeout(timer));
+            check();
+            const known=new Set(list.accounts.map(a=>a.ref));
+            const isObj=typeof answer==='object'&&answer!==null&&!Array.isArray(answer);
+            const refs:unknown=isObj?(answer as {accounts?:unknown}).accounts:answer;
+            const remember:unknown=isObj?(answer as {remember?:unknown}).remember:undefined;
+            if(isObj&&Object.keys(answer as object).some(k=>k!=='accounts'&&k!=='remember'))throw new CeremonyError('choice_invalid');
+            if(remember!==undefined&&typeof remember!=='boolean')throw new CeremonyError('choice_invalid');
+            if(!Array.isArray(refs)||!refs.length||new Set(refs).size!==refs.length||refs.some(r=>typeof r!=='string'||!known.has(r))||(list.max!==undefined&&refs.length>list.max))throw new CeremonyError('choice_invalid');
+            const sealedRelease=await c.customerBuildChoiceRelease(built.ticket,refs as string[],remember===undefined?{}:{remember});
+            await this.http(`/jobs/${segment(req.jobId)}/choice`,'POST',{sealedRelease},signal);chosen=true;
+          }
         } else if(state.status==='expired')throw new JobExpiredError();
         else if(state.status==='failed')throw error(state.error?.code);
         else if(state.status==='cancelled')throw new CeremonyError('cancelled');
@@ -473,7 +597,7 @@ export class BanklinkV2 {
       if(typeof req?.jobId==='string')try{await this.http(`/jobs/${segment(req.jobId)}`,'DELETE');}catch{}
       if(signal.aborted)throw new CeremonyError(opts.signal?.aborted?'cancelled':'timeout');
       if(e instanceof CeremonyError)throw e;throw new CeremonyError('operation_failed');
-    }
+    } finally { chooser?.encPriv.fill(0); }
   }
 }
 export default BanklinkV2;

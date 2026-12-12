@@ -1,6 +1,6 @@
 # @banklink/sdk
 
-Official Banklink SDK for TypeScript and Node.js. Version **0.6.0**, Node 20+. The v2 client bundles `@banklink/crypto` with two production worker roots pinned. V2 is available to every organisation. Your live API key needs the `v2` scope, which you can [turn on for a key](https://docs.banklink.co.za/v2/api-keys) in the dashboard. The Python SDK remains v1-only.
+Official Banklink SDK for TypeScript and Node.js. Version **0.7.0**, Node 20+. The v2 client bundles `@banklink/crypto` with two production worker roots pinned. V2 is available to every organisation. Your live API key needs the `v2` scope, which you can [turn on for a key](https://docs.banklink.co.za/v2/api-keys) in the dashboard. For Python integrations, see the [Python v2 guide](https://docs.banklink.co.za/v2/python).
 
 ## Customer-held-key v2
 
@@ -23,13 +23,13 @@ const result = await banklink.profiles.sync(profile.id, {
 
 `key` and `keyProvider` are mutually exclusive. The provider loads lazily; it must return the same current seed throughout an operation. Fields, account/date parameters and OTP are sealed locally. The API receives only public registration, envelope and sealed ceremony payloads. Results are opaque worker JSON, returned as `unknown` for caller validation. Create returns `{id, bankId, data}`. Never log secrets or whole transport bodies.
 
-Supported: `keys.init(backedUpSeed?)`, `current()`, `pending()`, `rotate(backedUpTargetSeed)`, `banks.list()`, `profiles.create/list/delete/verify/sync/syncOnce`. Verify uses a link job; syncOnce takes `{bank, fields, ...jobOptions}`. Every job method accepts `onOtp`, `signal`, `timeoutMs` and sealed request options `accounts/fromDate/toDate`. Without `onOtp`, OTP cancels the active job and throws `OtpRequiredError`.
+Supported: `keys.init(backedUpSeed?)`, `current()`, `pending()`, `rotate(backedUpTargetSeed)`, `banks.list()`, `profiles.create/list/delete/verify/sync/syncOnce`. Verify uses a link job; syncOnce takes `{bank, fields, ...jobOptions}`. Every job method accepts `onOtp` (and `create`/`verify`/`sync`/`syncOnce` accept `onAccountChoice`), `signal`, `timeoutMs` and sealed request options `accounts/fromDate/toDate`. Without `onOtp`, OTP cancels the active job and throws `OtpRequiredError`.
 
 Back up seeds **before** registration/rotation. SDK `keys.init()` returns a generated seed; interactive apps should instead generate/back up a seed with the crypto package before passing it to `keys.init(seed)`. A caller that loses the init return value still needs its prior backup. Lost seed means re-linking; Banklink can't recover it and the portal has no reset.
 
 **Rotating your key** (`keys.rotate(backedUpTargetSeed, {rollDataKeys?})`) re-wraps each profile's data key locally: it fetches the profile's `W` (never `C`), opens it with the old key, seals the same data key to the new key, checks the result, and sends it with an approval signed by the old key. No worker job and no bank login. During a partial rotation keep **both** old and target seeds and call `keys.rotate(theSameTargetSeed)` again; profiles already on the target are skipped using public metadata `kid`. Don't run syncs with the old seed while a rotation is in progress (a profile with a live job can't be re-wrapped and returns `job_exists`; retry after it finishes). The client's seed changes only after completion. The data key itself changes on the next successful job; if the old seed may have leaked, pass `rollDataKeys: true` (one verify job per profile) or call `profiles.verify(id)` for each profile with the new seed.
 
-**IP allowlists:** an API key can be restricted to IP addresses or CIDR ranges in the developer portal. Calls from elsewhere fail with `CeremonyError` code `ip_not_allowed`. The [v2 sandbox](https://docs.banklink.co.za/v2/sandbox) requires SDK 0.8.0 or later to use a v2-enabled `sk_test_` key. SDK 0.7.0 supports live v2 and the v1 sandbox.
+**IP allowlists:** when an API key is restricted to IP addresses or CIDR ranges, calls from elsewhere fail with `CeremonyError` code `ip_not_allowed`. The [v2 sandbox](https://docs.banklink.co.za/v2/sandbox) requires SDK 0.8.0 or later to use a v2-enabled `sk_test_` key. SDK 0.7.0 supports live v2 and the v1 sandbox.
 
 Default bounds: HTTP 10 seconds/3 MiB, job execution 240 seconds, polling from 250 ms backing off to 2 s, at most three OTP prompts. Options: `requestTimeoutMs`, `timeoutMs`, `pollIntervalMs`. Releases, OTP and collection are never retried, except after a 429 (refused before it was handled, so safe to resend). If a release/collection response is lost, start a fresh job; the result may be unrecoverable. Failures attempt DELETE with an independent HTTP deadline; worker TTL is the fallback. A create response lost before the job id is known cannot be explicitly cancelled. Profile creation may have succeeded even if verification fails; inspect metadata and verify or delete it.
 
@@ -45,24 +45,26 @@ Use Node 24 or later: its OpenSSL 3.5 also negotiates post-quantum TLS (X25519ML
 
 ## Hosted links and named public keys
 
-Create a saved hosted link for a customer using your organisation's approved merchant profile and active customer key. The hosted page encrypts the login with that key. Your application collects the account details and authorises later fetches.
+With an approved link profile, you can send the customer a link that saves the encrypted login and fetches transactions in one sign-in. The hosted page locks the login to your customer key. Your application can authorise later refreshes with the same key.
 
 ```ts
 const link = await banklink.linkRequests.create({
   reference: 'customer-4821',
-  customerKeyId: (await banklink.keys.current()).kid,
   bankId: 'fnb',
+  fetchTransactions: true,
 });
 // Send link.url to the account holder, then wait for completion.
 const { profileId, data } = await banklink.linkRequests.result(link.id);
-const transactions = await banklink.profiles.sync(profileId!);
+// data contains the first transactions. Keep profileId for later refreshes.
 ```
 
-`linkRequests` and `accessRequests` provide `create`, `get`, `revoke` and `result`. `result` opens the sealed result once within 24 hours of completion. A completed result stays encrypted with its original key through rotation, so retain that seed until its outstanding results have been collected or expired. Completion webhooks contain ids only. Saved hosted links currently support FNB, Standard Bank and Capitec.
+From 0.9.0, `fetchTransactions` defaults to true on saved links. The initial fetch reads every account under the login. Each successful live fetch costs one credit per started ten accounts, or one credit for all accounts on trial. Calling `profiles.sync` starts another fetch. To set up a login without fetching or to let FNB customers choose which accounts to save, pass `fetchTransactions: false`. Omit this option on access requests. Existing setup links still return account details only.
+
+`linkRequests` and `accessRequests` provide `create`, `get`, `revoke` and `result`. `result` opens the sealed result once within 24 hours of completion. A completed result stays encrypted with its original key through rotation, so retain that seed until its outstanding results have been collected or expired. Completion webhooks contain ids only. See [Hosted links](https://docs.banklink.co.za/v2/hosted-links) for bank coverage and account choice.
 
 Use `banklink.keys.generate()` to generate a private seed locally. Back it up in your secret manager and configure the client with `key` or `keyProvider`. `await banklink.keys.publicKey(workspaceId)` exports the signed public registration beginning with `blpub_v1_`, which you can name and add under Settings → Customer keys. Passing the workspace id makes the export local. Omitting it resolves the organisation through the API. The private seed stays in your systems.
 
-Each organisation has one active customer key. The stable `ck_…` id selects it in the SDK's `customerKeyId` field or `customer_key_id` on `POST /v1/link-requests`. Pending links must be recreated after rotating away from their selected key.
+Each workspace has one API key (the customer key your systems hold), plus a key the dashboard makes in each team member's browser. The stable `ck_…` id selects a key in the SDK's `customerKeyId` field or `customer_key_id` on `POST /v1/link-requests`. Pending links must be recreated after rotating away from their selected key.
 
 ## One-off fetches and progress
 
@@ -85,15 +87,49 @@ const result = await banklink.profiles.syncOnce({
 
 `onStatus` reports `preparing`, `signing_in`, `awaiting_approval`, `awaiting_otp`, `fetching` and `decrypting`. Stages can be skipped. An approval event includes `expiresAt` and may include `resent` when the bank sends another notification. The callback's errors are ignored so display failures do not break jobs.
 
+## Choosing accounts
+
+Pass `onAccountChoice` to `profiles.create`, `profiles.verify`, `profiles.sync` or `profiles.syncOnce` to let the customer pick which accounts are read. The SDK makes a throwaway key for the job; the worker signs in, then sends the list of accounts on the login sealed to that key, so only your process can read it. Return the `ref`s to read, or `{ accounts, remember }`. Nothing is fetched for the others, and only chosen accounts are billed.
+
+```ts
+const result = await banklink.profiles.syncOnce({
+  bank: 'fnb',
+  fields: await collectBankLoginPrivately(),
+  onAccountChoice: async (accounts, { max, expiresAt }) => {
+    // accounts: { ref, name, number, type?, profile? }[]. `number` is unmasked: mask it before showing it.
+    return await askCustomerToPick(accounts, { max, expiresAt }); // string[] of refs
+  },
+});
+```
+
+- Look for `accountChoice: true` in `banks.list()` (`sync`, `syncOnce`) and `rememberedChoice: true` (`profiles.create`, `profiles.verify`: a link without it behaves as without the option, and nothing is asked). For a bank without the matching flag, no chooser is sent and the fetch reads every account as it does today, and the callback is not called.
+- Without `onAccountChoice`, no chooser is sent. A saved login that remembers a choice then reads only those accounts; if none of them is left it, or a choice is still owed, fails with `ChoiceRequiredError` (`choice_required`) and reads nothing. To recover, run `profiles.verify(id, { onAccountChoice })` (a link always saves the choice), or a `sync` whose `onAccountChoice` returns `{ accounts, remember: true }`; returning plain refs does not fix it.
+- Remembering: return `{ accounts: string[]; remember?: boolean }` instead of a list. `remember: true` saves this choice as the saved login's scope, so later `sync` calls read only those accounts, with or without the customer present. `false` or absent means this fetch only: a choice already saved is kept. On `profiles.create` and `profiles.verify` the choice is always saved. `profiles.create` with a chooser marks the new login as owing a choice, so it never reads everything before one is made. `syncOnce` has no saved login and remembers nothing. Accounts already in the saved choice have `remembered: true` in the list you are given, so you can pre-tick them. The worker may skip the question (a single account, or the saved choice still matches), so the callback is not always called.
+- Answer before `expiresAt` (at most 3 minutes). An empty list, an unknown or repeated `ref`, or more than `max` refs throws `CeremonyError` `choice_invalid`; running out of time throws `choice_expired`.
+- Not combinable with `accounts`. `onStatus` also reports `awaiting_account_choice`.
+- The chooser's private key is wiped when the job ends. The `ChoiceAccount` type is exported.
+
 The API relays encrypted credentials, releases and results. The Banklink-operated worker decrypts credentials briefly to sign in to the bank and encrypts results to your job key. This is not operator-blind execution. Keep bank login collection and OTP entry in your own private input flow.
 
 The CLI and MCP server are on hold. This release contains neither a `banklink` executable nor an `@banklink/sdk/mcp` export.
 
-## Source and verification
+## Reproducible local simulator
 
-The customer-side cryptographic source is available in [`crypto-source/src`](crypto-source/src), alongside frozen vectors in [`crypto-source/test-vectors`](crypto-source/test-vectors). The installed package bundles crypto 0.3.0; a separate crypto registry install is not needed.
+From the repository root (no `.env`, DB, Redis, Pi, bank, secrets or production entry point):
 
-The integration tests and offline simulator run from the source monorepo. They cover sealed credentials and results, ticket tampering, worker-list rollback, OTP, cancellation, rotation, one-off keys and progress. A clean packed-package install is checked before release.
+```sh
+npm ci --ignore-scripts --prefix banklink/sdks/crypto
+npm run build --prefix banklink/sdks/crypto
+(cd banklink/sdks/crypto && npm pack --pack-destination ../node/vendor)
+npm ci --ignore-scripts --prefix banklink/dashboard/server
+npm ci --ignore-scripts --prefix banklink/sdks/node
+npm test --prefix banklink/sdks/node
+npm run simulator --prefix banklink/sdks/node
+```
+
+The checked-in vendor artifact is identical to the server's crypto artifact. Rebuilding must preserve frozen vectors. The SDK bundles its installed packed crypto dependency so a local SDK tarball installs outside this checkout. The public mirror includes the customer-side crypto source for inspection.
+
+The simulator opens an ephemeral loopback HTTP port, installs the actual API router/service with a memory repository and crypto-backed fake worker, and runs create → sync → sync → rotate (local re-wrap) → sync plus fields/OTP. It closes its listener automatically. This is not API-to-Pi integration. Read [phase 4 readiness](../../../docs/architecture/ceremony/PHASE4-SDK-READINESS.md) for exact validation and deferred production gates.
 
 ## Deprecated v1 API (compatibility)
 
