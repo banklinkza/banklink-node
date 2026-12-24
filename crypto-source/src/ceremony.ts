@@ -48,12 +48,16 @@ export interface CustomerReleaseInput {
   rekeyTo?: CustomerPublicKey;
   /**
    * Hosted link (08 §7.2): the org's real key, when `keys` is a per-job signer paired with its encPub.
-   * A link that remembers a choice returns its saved login locked to this key. `fields` mode on `link` only.
+   * A link or fetch that remembers a choice returns its saved login locked to this key. `fields` mode on a saved
+   * `link` or a saved fetch (`sync` with a profileId, 0.6.0) only, and required there with a chooser.
    */
   saveTo?: CustomerPublicKey;
+  /** Reconnect links (0.7.0): the version of the envelope locked to `saveTo`, 2–2147483647. Only with `saveTo`. Default 2. */
+  saveVersion?: number;
   /**
    * Account choice (08 §2.1, §7.2): the worker pauses after sign-in and seals the account list to this key.
-   * Sync or link only, and not together with a non-empty `request.accounts`.
+   * Sync or link only, and not together with a non-empty `request.accounts`. `max` (1–50, 0.6.0) caps how many
+   * accounts may be chosen; it travels inside the sealed release, so the worker enforces it.
    */
   chooser?: ChooserPublicKey;
 }
@@ -105,6 +109,7 @@ export async function customerBuildRelease(
         v: 1, type: "bl.release", ticketHash: th, mode: "dek", dek: b64u(dek), customer: publicPart(keys),
         ...(ticket.operation === "rekey" ? { rekeyTo: assertCustomerPublicKey(input.rekeyTo) } : {}),
         ...(input.saveTo ? { saveTo: input.saveTo } : {}),
+        ...(input.saveVersion !== undefined ? { saveVersion: input.saveVersion } : {}),
         ...(input.request ? { request: input.request } : {}),
         ...(input.chooser ? { chooser: input.chooser } : {}),
       };
@@ -113,6 +118,7 @@ export async function customerBuildRelease(
         v: 1, type: "bl.release", ticketHash: th, mode: "fields", fields: input.fields!, customer: publicPart(keys),
         ...(input.device ? { device: input.device } : {}),
         ...(input.saveTo ? { saveTo: input.saveTo } : {}),
+        ...(input.saveVersion !== undefined ? { saveVersion: input.saveVersion } : {}),
         ...(input.request ? { request: input.request } : {}),
         ...(input.chooser ? { chooser: input.chooser } : {}),
       };
@@ -178,10 +184,12 @@ export interface OpenedRelease {
   plaintext: CredentialPlaintext;
   customer: CustomerPublicKey;
   rekeyTo?: CustomerPublicKey;
-  /** Hosted link (08 §7.2): where a remembered choice's new saved login is locked. Only from inside the sealed release. */
+  /** Hosted saved link or saved fetch (08 §7.2): where a remembered choice's new saved login is locked. Only from inside the sealed release. */
   saveTo?: CustomerPublicKey;
+  /** With `saveTo` (0.7.0): the version that saved login is sealed at. Absent = 2. */
+  saveVersion?: number;
   request?: ReleaseRequestParams;
-  /** Present when the customer chooses the accounts (08 §2.1). Taken only from inside the sealed release. */
+  /** Present when the customer chooses the accounts (08 §2.1), with its `max` if any. Taken only from inside the sealed release. */
   chooser?: ChooserPublicKey;
 }
 
@@ -220,6 +228,7 @@ export async function workerOpenRelease(session: WorkerSession, body: WorkerRunB
     ticket, ticketHash: th, mode: release.mode, plaintext, customer,
     ...(release.rekeyTo ? { rekeyTo: release.rekeyTo } : {}),
     ...(release.saveTo ? { saveTo: release.saveTo } : {}),
+    ...(release.saveVersion !== undefined ? { saveVersion: release.saveVersion } : {}),
     ...(release.request ? { request: release.request } : {}),
     ...(release.chooser ? { chooser: release.chooser } : {}),
   };
@@ -274,9 +283,11 @@ export interface WorkerOutcome {
  * Worker, after the connector ran (or straight away for rekey): seal the result to the customer and,
  * in dek mode, rotate C/W to rekeyTo ?? customer — keys taken only from inside the sealed release.
  * Rotation keeps the remembered choice unless `outcome.accounts` replaces (object) or clears (null) it.
- * In fields mode, a `link` whose release names `saveTo` and a new choice memory also returns a version-2 envelope
- * locked to `saveTo` (08 §7.2: it replaces the client's version-1 envelope, which carries the pending marker).
- * Otherwise (pending, null, undefined, or no saveTo) none.
+ * In fields mode, a saved `link` or (0.6.0) a saved fetch (`sync` with a profileId) whose release names `saveTo`, given
+ * a new choice memory or (0.8.0) new device state, also returns an envelope locked to `saveTo` (08 §7.2: it replaces the
+ * client's envelope), at the release's `saveVersion` (0.7.0, reconnect links) or else version 2.
+ * Otherwise none. With a chooser in the release a choice is owed, so device state alone is never enough there: the
+ * client's envelope, with its pending marker, stays.
  */
 export async function workerFinish(
   opened: OpenedRelease,
@@ -291,9 +302,14 @@ export async function workerFinish(
   );
   const device = outcome.device ?? opened.plaintext.device;
   if (opened.mode !== "dek") {
-    if (ticket.operation !== "link" || ticket.profileId === null || !opened.saveTo || !isChoiceMemory(memory)) return { sealedResult };
-    const plaintext: CredentialPlaintext = { v: 2, fields: opened.plaintext.fields, ...(device ? { device } : {}), accounts: memory };
-    const meta = assertMeta({ orgId: ticket.orgId, profileId: ticket.profileId, bankId: ticket.bankId, credentialVersion: 2 });
+    // A saved link or a saved fetch (a sync for a saved login): the same rule, the same envelope.
+    const choice = isChoiceMemory(memory) ? memory : undefined;
+    if ((ticket.operation !== "link" && ticket.operation !== "sync") || ticket.profileId === null || !opened.saveTo
+      || !(choice || (outcome.device && !opened.chooser))) {
+      return { sealedResult };
+    }
+    const plaintext: CredentialPlaintext = { v: choice ? 2 : 1, fields: opened.plaintext.fields, ...(device ? { device } : {}), ...(choice ? { accounts: choice } : {}) };
+    const meta = assertMeta({ orgId: ticket.orgId, profileId: ticket.profileId, bankId: ticket.bankId, credentialVersion: opened.saveVersion ?? 2 });
     return { sealedResult, rotated: await createEnvelope(plaintext, meta, opened.saveTo, opts) };
   }
   const accounts = memory === undefined ? opened.plaintext.accounts : memory ?? undefined;

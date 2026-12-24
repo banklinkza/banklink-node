@@ -1,6 +1,6 @@
 # @banklink/sdk
 
-Official Banklink SDK for TypeScript and Node.js. Version **0.7.0**, Node 20+. The v2 client bundles `@banklink/crypto` with two production worker roots pinned. V2 is available to every organisation. Your live API key needs the `v2` scope, which you can [turn on for a key](https://docs.banklink.co.za/v2/api-keys) in the dashboard. For Python integrations, see the [Python v2 guide](https://docs.banklink.co.za/v2/python).
+Official Banklink SDK for TypeScript and Node.js. Version **0.10.0**, Node 20+. The v2 client bundles `@banklink/crypto` with two production worker roots pinned. V2 is available to every organisation. Your live API key needs the `v2` scope, which you can [turn on for a key](https://docs.banklink.co.za/v2/api-keys) in the dashboard. For Python integrations, see the [Python v2 guide](https://docs.banklink.co.za/v2/python).
 
 ## Customer-held-key v2
 
@@ -58,9 +58,11 @@ const { profileId, data } = await banklink.linkRequests.result(link.id);
 // data contains the first transactions. Keep profileId for later refreshes.
 ```
 
-From 0.9.0, `fetchTransactions` defaults to true on saved links. The initial fetch reads every account under the login. Each successful live fetch costs one credit per started ten accounts, or one credit for all accounts on trial. Calling `profiles.sync` starts another fetch. To set up a login without fetching or to let FNB customers choose which accounts to save, pass `fetchTransactions: false`. Omit this option on access requests. Existing setup links still return account details only.
+From 0.9.0, `fetchTransactions` defaults to true on saved links. The first fetch and later refreshes respect the accounts selected on the hosted page. A bank without account choice returns all accounts. Each successful live fetch costs one credit per started ten accounts, or one credit for all accounts on trial. Calling `profiles.sync` starts another fetch. To set up a login without fetching, pass `fetchTransactions: false`. Omit this option on access requests. Existing setup links still return account details only.
 
-`linkRequests` and `accessRequests` provide `create`, `get`, `revoke` and `result`. `result` opens the sealed result once within 24 hours of completion. A completed result stays encrypted with its original key through rotation, so retain that seed until its outstanding results have been collected or expired. Completion webhooks contain ids only. See [Hosted links](https://docs.banklink.co.za/v2/hosted-links) for bank coverage and account choice.
+Pass `customization: 'lending_v1'` to use one of your [link customizations](https://docs.banklink.co.za/v2/hosted-links#customize-the-hosted-page) for the hosted page; without it, your `default` applies.
+
+`linkRequests` and `accessRequests` provide `create`, `get`, `revoke` and `result`. `result` opens the sealed result within 24 hours of completion. If it fails on the way, call it again: the API deletes its copy once the SDK has opened it. A completed result stays encrypted with its original key through rotation, so retain that seed until its outstanding results have been collected or expired. Completion webhooks contain ids only. See [Hosted links](https://docs.banklink.co.za/v2/hosted-links) for bank coverage and account choice.
 
 Use `banklink.keys.generate()` to generate a private seed locally. Back it up in your secret manager and configure the client with `key` or `keyProvider`. `await banklink.keys.publicKey(workspaceId)` exports the signed public registration beginning with `blpub_v1_`, which you can name and add under Settings → Customer keys. Passing the workspace id makes the export local. Omitting it resolves the organisation through the API. The private seed stays in your systems.
 
@@ -68,7 +70,9 @@ Each workspace has one API key (the customer key your systems hold), plus a key 
 
 ## One-off fetches and progress
 
-A one-off fetch needs a live API key with the `v2` scope, but no saved customer seed or key registration. The SDK creates a throwaway key in memory for the job and wipes its key buffers afterwards.
+A one-off fetch needs a live API key with the `v2` scope, but no saved customer seed or key registration. The SDK creates a throwaway key in memory for the job and wipes its key buffers afterwards. If the connection drops before the result arrives, the key stays in this client's memory for `profiles.result(jobId)`, for 25 minutes at most.
+
+If a fetch ends with `transport_error` or `timeout`, it may have finished without you. `await banklink.profiles.result(error.jobId)` returns its result again within 15 minutes, without contacting the bank and without another charge. See [When a fetch fails](https://docs.banklink.co.za/v2/fetch-errors#timeout-and-transport_error).
 
 ```ts
 import { BanklinkV2 } from '@banklink/sdk/v2';

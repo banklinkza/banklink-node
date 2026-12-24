@@ -155,9 +155,14 @@ export function generateWorkerTempKeyPair(opts: RuntimeOpts & { classical?: bool
 /** Public half of a per-job chooser key. It travels inside the sealed release (`release.chooser`). */
 export interface ChooserPublicKey {
   encPub: string;
+  /**
+   * W4a (link-account-modes §8.1): the most accounts the customer may choose, an integer from 1 to 50 (`1` = pick one).
+   * It is inside the sealed, approved release, so the worker enforces it. Absent = no cap beyond the list.
+   */
+  max?: number;
 }
 
-export interface ChooserKeys extends ChooserPublicKey {
+export interface ChooserKeys extends Omit<ChooserPublicKey, "max"> {
   encPriv: Uint8Array;
 }
 

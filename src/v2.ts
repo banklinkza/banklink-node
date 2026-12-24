@@ -2,6 +2,11 @@ import { hkdfSync, randomUUID } from 'node:crypto';
 import * as c from '@banklink/crypto';
 
 export class CeremonyError extends Error {
+  /**
+   * The job this error is about, once there was one. Keep it with your own record of the fetch: `profiles.result(jobId)`
+   * says how the job ended, and returns its result if it finished and you never received it.
+   */
+  declare readonly jobId?: string;
   constructor(public readonly code: string, public readonly status = 0) { super(code); this.name = new.target.name; }
 }
 export class KeyRequiredError extends CeremonyError { constructor(){ super('key_required'); } }
@@ -36,6 +41,37 @@ function error(code: unknown, status=0): CeremonyError {
   if(code==='choice_required') return new ChoiceRequiredError();
   return new CeremonyError(typeof code==='string'&&safeCodes.has(code)?code:'api_error',status);
 }
+/** Runs `fn`; an error it throws names the job. */
+async function aboutJob<T>(jobId: string, fn: () => Promise<T>): Promise<T> {
+  try { return await fn(); } catch(e) { throw e instanceof CeremonyError ? Object.assign(e,{jobId}) : e; }
+}
+/** The job has ended without a result (or its result is gone): the error that says why. Nothing to throw while it runs. */
+function ended(state:any): CeremonyError|undefined {
+  if(state.status==='failed') return error(state.error?.code);
+  if(state.status==='expired') return new JobExpiredError();
+  if(state.status==='cancelled') return new CeremonyError('cancelled');
+  if(state.status==='completed'&&!state.sealedResult) return new CeremonyError('result_unavailable');
+}
+/**
+ * Asks the API to keep a finished result until this client confirms it (DELETE /jobs/:id/result), instead of wiping it as
+ * it is sent. Reading a job, and cancelling one that turns out to have finished, can then be repeated without losing a
+ * fetch that was paid for. An API without this ignores the header, and a result is read once.
+ */
+const KEEP_RESULT={'Banklink-Keep-Result':'1'};
+/** This client can check the ticket of a saved link that also fetched (SDKs before 0.9.0 can't, and are refused). */
+const SAVED_FETCH={'Banklink-Hosted-Result':'sync'};
+/** How long the API holds an API job's result once it has finished, collected or not. */
+const RESULT_MS=900000;
+/**
+ * How often a look at a job is tried before giving up, with the default poll interval: about half a minute while the job
+ * runs, and a few seconds for a result() call, which its caller can simply make again.
+ */
+const TRIES={running:8,result:4};
+/** The call failed on the way, so it says nothing about the job. Anything the API answered (4xx) is final. */
+const lost=(e:CeremonyError)=>e.status>=500||(e.status===0&&(e.code==='transport_error'||e.code==='timeout'));
+/** Waits, or throws `cancelled` as soon as the signal aborts. */
+const pause=(ms:number,signal?:AbortSignal)=>new Promise<void>((resolve,reject)=>{const timer=setTimeout(done,ms);function done(){clearTimeout(timer);signal?.removeEventListener('abort',done);signal?.aborted?reject(new CeremonyError('cancelled')):resolve();}signal?.addEventListener('abort',done,{once:true});});
+const wipe=(keys:c.CustomerKeys)=>{keys.encPriv.fill(0);keys.sigPriv.fill(0);};
 export interface VersionCache { read(): Promise<number>; write(version: number): Promise<void> }
 /**
  * The v2 sandbox's worker root. Test keys (sk_test_) trust this root and nothing else; live keys
@@ -52,7 +88,7 @@ export const isTestKey = (apiKey: string) => apiKey.startsWith('sk_test_');
  * other login: the sandbox keys are public, so a real login must never be sealed to them.
  */
 export const SANDBOX_USERNAMES: ReadonlySet<string> = new Set([
-  'user_good', 'user_many', 'user_single', 'user_profiles', 'user_bad', 'user_locked', 'user_banking_off', 'user_approve', 'user_noapprove', 'user_qr_retry', 'user_noscan', 'user_otp', 'user_unavailable',
+  'user_good', 'user_many', 'user_single', 'user_profiles', 'user_one_fails', 'user_password_changed', 'user_bad', 'user_locked', 'user_banking_off', 'user_approve', 'user_noapprove', 'user_qr_retry', 'user_noscan', 'user_otp', 'user_unavailable',
 ]);
 /**
  * With a test key, the customer key comes from the seed through this HKDF label, not from the seed
@@ -187,6 +223,11 @@ export interface V2HostedRequestInput {
   redirectUrl?: string;
   /** Signed completion notice (ids only, never bank data), on your verified domain. */
   webhookUrl?: string;
+  /**
+   * The name of one of your link customizations: how the hosted page looks and reads for this
+   * request. Omitted, your `default` customization applies. An unknown name is `customization_not_found`.
+   */
+  customization?: string;
 }
 export interface V2HostedRequest {
   id:string; kind:'link'|'access'; status:'pending'|'completed'|'expired'|'revoked'; reference:string; bankId:string|null;
@@ -200,6 +241,8 @@ export interface V2HostedRequest {
   dateRange:{dateFrom?:string;dateTo?:string}; redirectUrl:string|null; webhookUrl:string|null;
   /** True when a saved link reads transactions during the first sign-in. Older links omit it. */
   fetchTransactions?: true;
+  /** The link customization's name (null: your default). */
+  customization?: string|null;
   /** Once completed: the saved profile (link requests), and the job whose result `result()` opens. */
   profileId:string|null; jobId:string|null;
   /** Why the customer's last attempt failed, e.g. bank_login_failed. The request stays open for a retry. */
@@ -271,15 +314,45 @@ export class BanklinkV2 {
         // A long Retry-After (e.g. the per-profile bank-login limit) won't clear in time: fail now, with retryAfterMs set.
         const after=(e as CeremonyError&{retryAfterMs?:number}).retryAfterMs;
         if(after!==undefined&&after>15000) throw e;
-        const wait=Math.max(after??1000,250);
-        await new Promise<void>((resolve,reject)=>{const timer=setTimeout(done,wait);function done(){clearTimeout(timer);signal?.removeEventListener('abort',done);signal?.aborted?reject(new CeremonyError('cancelled')):resolve();}signal?.addEventListener('abort',done,{once:true});});
+        await pause(Math.max(after??1000,250),signal);
       }
     }
   }
+  /** Repeats a call about a job that failed on the way, after a growing wait. Only for calls that are safe to repeat. */
+  private async repeat<T>(call:()=>Promise<T>,tries:number,signal?:AbortSignal):Promise<T> {
+    const first=this.options.pollIntervalMs??250;
+    for(let failures=1;;failures++) {
+      try { return await call(); }
+      catch(e) {
+        if(!(e instanceof CeremonyError)||failures>=tries||signal?.aborted) throw e;
+        // Too many requests just now: with a time limit to stop at, wait as long as the API asks.
+        const limited=signal&&e.code==='rate_limited';
+        if(!lost(e)&&!limited) throw e;
+        await pause(Math.max(first,Math.min(8000,first*2**failures),(limited&&(e as CeremonyError&{retryAfterMs?:number}).retryAfterMs)||0),signal);
+      }
+    }
+  }
+  /**
+   * How a job stands. Reading it changes nothing: a finished result stays until confirm(), or its time limit. `signal`:
+   * the time limit of the running job this is a poll of.
+   */
+  private job(jobId:string,signal?:AbortSignal,headers?:Record<string,string>):Promise<any> {
+    return this.repeat(()=>this.http(`/jobs/${segment(jobId)}`,'GET',undefined,signal,{...KEEP_RESULT,...headers}),signal?TRIES.running:TRIES.result,signal);
+  }
+  /**
+   * The result has been opened, so the API can delete its copy now. Best effort: the caller already has the data, so this
+   * neither fails the fetch nor holds it up for long, and an unconfirmed copy goes at its time limit.
+   */
+  private async confirm(jobId:string):Promise<void> {
+    const signal=AbortSignal.timeout(5000);
+    try{await this.repeat(()=>this.http(`/jobs/${segment(jobId)}/result`,'DELETE',undefined,signal),3,signal);}catch{/* the time limit applies */}
+  }
   private async request(path:string, method:string, body?:unknown, signal?:AbortSignal, headers?:Record<string,string>):Promise<any> {
     const timeout=AbortSignal.timeout(this.options.requestTimeoutMs??10000);
+    let status=0;
     try {
       const response=await (this.options.fetch??fetch)(this.base+path,{method,redirect:'error',headers:{...headers,Authorization:`Bearer ${this.options.apiKey}`,'Content-Type':'application/json','Banklink-PQ':'1'},body:body===undefined?undefined:JSON.stringify(body),signal:signal?AbortSignal.any([signal,timeout]):timeout});
+      if(!response.ok)status=response.status;
       // Read under the same deadline, with a hard response bound.
       const reader=response.body?.getReader(); let size=0; const chunks:Uint8Array[]=[];
       if(reader) { for(;;) { const {done,value}=await reader.read(); if(done) break; size+=value.length; if(size>3*1024*1024){await reader.cancel();throw new CeremonyError('response_too_large');} chunks.push(value); } }
@@ -291,10 +364,10 @@ export class BanklinkV2 {
       const data=JSON.parse(Buffer.concat(chunks).toString('utf8'));
       if(!response.ok) { if(data?.error?.code==='key_required'&&typeof data.orgId==='string') { const e=new KeyRequiredError() as KeyRequiredError & {orgId:string}; e.orgId=data.orgId;throw e; } throw error(data?.error?.code,response.status); }
       return data;
-    } catch(e) { if(e instanceof CeremonyError)throw e; throw new CeremonyError(signal?.aborted?'cancelled':timeout.aborted?'timeout':'transport_error'); }
+    } catch(e) { if(e instanceof CeremonyError)throw e; throw new CeremonyError(signal?.aborted?'cancelled':timeout.aborted?'timeout':'transport_error',status); }
   }
   private async org():Promise<string> { try{return (await this.http('/keys/current')).orgId;}catch(e){if(e instanceof KeyRequiredError && 'orgId' in e)return String(e.orgId);throw e;} }
-  private async hosts(signal:AbortSignal) {
+  private async hosts(signal=AbortSignal.timeout(this.options.requestTimeoutMs??10000)) {
     try {
       // A test key gets the sandbox's list and accepts only the sandbox root: if a sandbox job were ever
       // handed a real worker's ticket, it would fail here, before anything is released. Sandbox list
@@ -444,30 +517,39 @@ export class BanklinkV2 {
       get:async(id:string):Promise<V2HostedRequest>=>this.bindHosted(await this.http(`/${path}/${segment(id)}`),kind),
       revoke:async(id:string)=>{await this.http(`/${path}/${segment(id)}`,'DELETE');},
       /**
-       * Open the first fetch, or the account list for setup-only links, with your own key.
-       * One collection only, within 24 hours of completion.
+       * Open the first fetch, or the account list for setup-only links, with your own key, within 24 hours of
+       * completion. Call it again if it fails on the way: the result is there until this has opened it once.
        */
       result:async(id:string):Promise<{jobId:string;profileId:string|null;bankId:string;data:unknown}>=>{
         const r:V2HostedRequest=await this.hostedRequests(path).get(id);
         if(r.id!==id||r.status!=='completed'||!r.jobId)throw new CeremonyError('request_not_completed');
-        // Results remain locked to the request's original key after a rotation.
-        // Check before the one-time collection so the wrong key cannot consume them.
-        const keys = await this.local(undefined, r.customerKeyId ?? (await this.keys.current()).kid);
-        const orgId = await this.org();
-        const hosts = await this.hosts(AbortSignal.timeout(this.options.requestTimeoutMs ?? 10000));
-        const syncLink = r.kind === 'link' && r.fetchTransactions === true;
-        const state=await this.http(`/jobs/${segment(r.jobId)}`,'GET',undefined,undefined,
-          syncLink ? { 'Banklink-Hosted-Result': 'sync' } : undefined);
-        if(state.jobId!==r.jobId||state.status!=='completed'||!state.sealedResult||!state.ticket)throw new CeremonyError('result_unavailable');
-        try{
-          // The customer's browser checked this ticket when the job ran; check it again here, as at its issue time.
-          const t=c.verifyTicket(state.ticket,state.ticketSig,hosts,{orgId,profileId:r.profileId,bankId:state.ticket.bankId,operation:r.kind==='link' && !syncLink?'link':'sync',releaseMode:'fields',credentialVersion:null},
-            {now:()=>new Date(Date.parse(state.ticket.issuedAt))});
-          if(t.jobId!==r.jobId||(r.bankId&&t.bankId!==r.bankId))throw new TicketInvalidError();
-          return {jobId:r.jobId,profileId:r.profileId,bankId:t.bankId,data:await c.customerOpenResult(state.sealedResult,keys,c.ticketHash(t),r.jobId)};
-        }catch{throw new TicketInvalidError();}
+        const jobId=r.jobId;
+        return aboutJob(jobId,async()=>{
+          // Results remain locked to the request's original key after a rotation.
+          // Check first: an API without Banklink-Keep-Result hands a result out once, and the wrong key must not use that up.
+          const keys = await this.local(undefined, r.customerKeyId ?? (await this.keys.current()).kid);
+          const orgId = await this.org(), hosts = await this.hosts();
+          const syncLink = r.kind === 'link' && r.fetchTransactions === true;
+          const state=await this.job(jobId,undefined,syncLink ? SAVED_FETCH : undefined);
+          if(state.jobId!==jobId||state.status!=='completed'||!state.sealedResult||!state.ticket)throw new CeremonyError('result_unavailable');
+          return this.open(state,keys,hosts,{orgId,profileId:r.profileId,...(r.bankId?{bankId:r.bankId}:{}),operation:r.kind==='link' && !syncLink?'link':'sync',releaseMode:'fields',credentialVersion:null});
+        });
       },
     };
+  }
+  /**
+   * Opens a finished job's result with only the API's reply to go on, then confirms it. The ticket, signed by the worker
+   * that ran the job, says whose result it is: it is checked as at its issue time, against what the caller knows (`expect`).
+   */
+  private async open(state:any,keys:c.CustomerKeys,hosts:c.HostList,expect:Partial<c.TicketExpectations>&{orgId:string}):Promise<{jobId:string;profileId:string|null;bankId:string;data:unknown}> {
+    let t:c.Ticket,data:unknown;
+    try{
+      t=c.verifyTicket(state.ticket,state.ticketSig,hosts,{...state.ticket,...expect},{now:()=>new Date(Date.parse(state.ticket.issuedAt))});
+      if(t.jobId!==state.jobId)throw new TicketInvalidError();
+      data=await c.customerOpenResult(state.sealedResult,keys,c.ticketHash(t),t.jobId);
+    }catch{throw new TicketInvalidError();}
+    await this.confirm(t.jobId);
+    return {jobId:t.jobId,profileId:t.profileId,bankId:t.bankId,data};
   }
   /** Hosted links save a profile and fetch in one sign-in. Use sync only for subsequent refreshes. */
   readonly linkRequests=this.hostedRequests('link-requests');
@@ -497,17 +579,47 @@ export class BanklinkV2 {
     sync:(id:string,opts:JobOptions={})=>this.saved(id,'sync',opts),
     /**
      * One-off fetch. Stores nothing and needs no customer key: a throwaway key is made in memory
-     * for this job, the result is sealed to it, and it's wiped when the job ends.
+     * for this job, the result is sealed to it, and it's wiped when the job ends. If the fetch may have finished without
+     * its result reaching you, the key stays in this client's memory for `result(jobId)`, until the API deletes the result.
      */
     syncOnce:async(input:CreateOptions)=>{
       input={...input,fields:this.sendable(input.fields)};
       const orgId=await this.org(),seed=c.generateSeed(),keys=c.deriveCustomerKeys(seed,{suite:this.suite});seed.fill(0);
+      let jobId='';
       try{
-        const req=await this.http('/sync-once','POST',{bankId:input.bank,ephemeralKey:true},input.signal);
+        const req=await this.http('/sync-once','POST',{bankId:input.bank,ephemeralKey:true},input.signal);jobId=req.jobId;
         return await this.execute(req,keys,orgId,{profileId:null,bankId:input.bank,operation:'sync',version:null},input,input.fields,undefined,true);
-      }finally{keys.encPriv.fill(0);keys.sigPriv.fill(0);}
+      }finally{if(this.oneOffKeys.get(jobId)!==keys)wipe(keys);}
     },
+    /**
+     * The result of a job that never reached you: `jobId` is on the error that `sync`, `verify`, `syncOnce` or a hosted
+     * `result(id)` threw. Contacts no bank and costs nothing. The result is there for 15 minutes after the job finished
+     * (24 hours for a hosted one), or until it has been opened once. Throws what ended a job that has none, and
+     * `job_not_finished` while it is still running. After `syncOnce`, only the client that made the call can open it.
+     */
+    result:(jobId:string):Promise<{jobId:string;profileId:string|null;bankId:string;data:unknown}>=>aboutJob(jobId,async()=>{
+      const state=await this.job(jobId,undefined,SAVED_FETCH);
+      if(state.jobId!==jobId)throw new TicketInvalidError();
+      const over=ended(state);
+      if(over){this.forget(jobId);throw over;}
+      if(state.status!=='completed')throw new CeremonyError('job_not_finished');
+      // `kid` names the key the result is sealed to, as rotations leave it behind; none for a one-off fetch.
+      const keys=state.kid?await this.local(undefined,state.kid):this.oneOffKeys.get(jobId);
+      if(!keys)throw new KeyMismatchError();
+      const result=await this.open(state,keys,await this.hosts(),{orgId:await this.org()});
+      this.forget(jobId);return result;
+    }),
   };
+  /**
+   * Throwaway keys of one-off fetches whose result may still be waiting (job id → key). Never written anywhere. Wiped once
+   * the result is opened, once the API says there is none, and in any case when it would have been deleted.
+   */
+  private readonly oneOffKeys=new Map<string,c.CustomerKeys>();
+  private remember(jobId:string,keys:c.CustomerKeys,until:number) {
+    this.oneOffKeys.set(jobId,keys);
+    setTimeout(()=>this.forget(jobId),Math.max(0,until-Date.now())).unref?.();
+  }
+  private forget(jobId:string) { const keys=this.oneOffKeys.get(jobId);if(keys){wipe(keys);this.oneOffKeys.delete(jobId);} }
   /** With a test key, only the synthetic sandbox fields (sandboxFields) are ever sealed; live keys send what they're given. */
   private sendable(fields:Record<string,string>) { return isTestKey(this.options.apiKey)?sandboxFields(fields):fields; }
   /** Whether to send a chooser: a sync needs the bank's `accountChoice`, a link its `rememberedChoice`. */
@@ -538,7 +650,7 @@ export class BanklinkV2 {
       try{return await Promise.race([aborted,Promise.resolve().then(()=>{check();return fn();})]);}
       finally{signal.removeEventListener('abort',abort);}
     };
-    let chooser:c.ChooserKeys|undefined;
+    let chooser:c.ChooserKeys|undefined,until=0;
     try {
       status({stage:'preparing'});check();
       if(opts.onAccountChoice&&(expect.operation==='sync'||expect.operation==='link')) {
@@ -550,6 +662,8 @@ export class BanklinkV2 {
         if(req.profile?.id!==expect.profileId||req.profile?.bankId!==expect.bankId||req.operation!==expect.operation||req.releaseMode!==(fields?'fields':'dek')||req.credential?.credentialVersion!==(expect.version??undefined)||req.expiresAt!==req.ticket.expiresAt)throw new TicketInvalidError();
         built=await c.customerBuildRelease(req,keys,{orgId,expect,fields,rekeyTo,...(chooser?{chooser:{encPub:chooser.encPub}}:{}),request:expect.operation==='rekey'?undefined:{...(opts.accounts?{accounts:opts.accounts}:{}),...(opts.fromDate?{fromDate:opts.fromDate}:{}),...(opts.toDate?{toDate:opts.toDate}:{})}},{hosts,requirePostQuantum:this.options.postQuantum!==false});
       }catch{throw new TicketInvalidError();}
+      // From here there can be a result: until the ticket expires the job can still finish, and the API holds what it brought.
+      until=Date.parse(built.ticket.expiresAt)+RESULT_MS;
       // A throwaway key isn't registered, so the API checks the approval against the key sent here.
       await this.http(`/jobs/${segment(req.jobId)}/release`,'POST',oneOffKey?{...built.response,customer:c.publicPart(keys)}:built.response,signal);
       status({stage:'signing_in'});
@@ -557,10 +671,14 @@ export class BanklinkV2 {
       let otpCount=0,chosen=false,poll=this.options.pollIntervalMs??250;const maxPoll=Math.max(poll,2000);
       for(;;) {
         check();if(Date.parse(built.ticket.expiresAt)<=Date.now())throw new JobExpiredError();
-        // Collection is destructive: use this exact response, never poll a completed job again.
-        const state=await this.http(`/jobs/${segment(req.jobId)}`,'GET',undefined,signal);
+        const state=await this.job(req.jobId,signal);
         if(state.jobId!==req.jobId)throw new TicketInvalidError();
-        if(state.status==='completed') { if(!state.sealedResult)throw new CeremonyError('result_unavailable');status({stage:'decrypting'});try{return await c.customerOpenResult(state.sealedResult,keys,built.ticketHash,req.jobId);}catch{throw new TicketInvalidError();} }
+        const over=ended(state);if(over)throw over;
+        if(state.status==='completed') {
+          status({stage:'decrypting'});
+          let data;try{data=await c.customerOpenResult(state.sealedResult,keys,built.ticketHash,req.jobId);}catch{throw new TicketInvalidError();}
+          await this.confirm(req.jobId);return data;
+        }
         if(state.status==='running')status(progress(state.progress,async()=>{check();await this.http(`/jobs/${segment(req.jobId)}/qr-retry`,'POST',{},signal);}));
         if(state.status==='awaiting_otp') {
           status({stage:'awaiting_otp'});
@@ -586,17 +704,19 @@ export class BanklinkV2 {
             const sealedRelease=await c.customerBuildChoiceRelease(built.ticket,refs as string[],remember===undefined?{}:{remember});
             await this.http(`/jobs/${segment(req.jobId)}/choice`,'POST',{sealedRelease},signal);chosen=true;
           }
-        } else if(state.status==='expired')throw new JobExpiredError();
-        else if(state.status==='failed')throw error(state.error?.code);
-        else if(state.status==='cancelled')throw new CeremonyError('cancelled');
-        else if(state.status!=='running'&&state.status!=='awaiting_release')throw new CeremonyError('invalid_response');
+        } else if(state.status!=='running'&&state.status!=='awaiting_release')throw new CeremonyError('invalid_response');
         await bounded(()=>new Promise<void>(resolve=>{const timer=setTimeout(done,poll);function done(){clearTimeout(timer);signal.removeEventListener('abort',done);resolve();}signal.addEventListener('abort',done,{once:true});}));
         poll=Math.min(maxPoll,Math.ceil(poll*1.5));
       }
     } catch(e) {
-      if(typeof req?.jobId==='string')try{await this.http(`/jobs/${segment(req.jobId)}`,'DELETE');}catch{}
-      if(signal.aborted)throw new CeremonyError(opts.signal?.aborted?'cancelled':'timeout');
-      if(e instanceof CeremonyError)throw e;throw new CeremonyError('operation_failed');
+      const reason=signal.aborted?new CeremonyError(opts.signal?.aborted?'cancelled':'timeout'):e instanceof CeremonyError?e:new CeremonyError('operation_failed');
+      if(typeof req?.jobId!=='string')throw reason;
+      // Stops a job that is still running, and its fetch is refunded. One that finished first was charged: the header
+      // leaves its result for profiles.result(). (An API without it wipes that result, and doesn't say how the job ended.)
+      let outcome:string|undefined;
+      try{outcome=(await this.http(`/jobs/${segment(req.jobId)}`,'DELETE',undefined,undefined,KEEP_RESULT)).status??'cancelled';}catch{/* no answer: it may still finish */}
+      if(oneOffKey&&until&&(outcome===undefined||outcome==='completed'))this.remember(req.jobId,keys,until);
+      throw Object.assign(reason,{jobId:req.jobId});
     } finally { chooser?.encPriv.fill(0); }
   }
 }

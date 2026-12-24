@@ -30,13 +30,21 @@ export interface Release {
   customer?: CustomerPublicKey;
   rekeyTo?: CustomerPublicKey;
   /**
-   * 08 §7.2: the key a hosted link's saved login is locked to. `fields` mode on a `link` ticket with a profileId only
-   * (and required there with a chooser); `encPub` must equal `customer.encPub`, so a release can't send the login to
-   * any key but the one the result is sealed to.
+   * 08 §7.2: the key a hosted link's saved login is locked to. `fields` mode on a `link` or `sync` ticket with a profileId
+   * only (a saved link or, from 0.6.0, a saved fetch), and required there with a chooser; `encPub` must equal
+   * `customer.encPub`, so a release can't send the login to any key but the one the result is sealed to.
    */
   saveTo?: CustomerPublicKey;
+  /**
+   * Reconnect links (0.7.0, link-reconnect §8.1): the credential version of the envelope locked to `saveTo`. Only with
+   * `saveTo`; an integer from 2 to 2147483647. Absent = 2 (a new link's page envelope is version 1).
+   */
+  saveVersion?: number;
   request?: ReleaseRequestParams;
-  /** Account choice (08 §2.1, §7.2): the key the account list is sealed to. `dek`/`fields` on `sync` or `link` only. */
+  /**
+   * Account choice (08 §2.1, §7.2): the key the account list is sealed to, and optionally the most accounts that may be
+   * chosen (`max`, 1–50). `dek`/`fields` on `sync` or `link` only.
+   */
   chooser?: ChooserPublicKey;
   /** Mode `choice` only (08 §2.3): the refs the customer chose. */
   accounts?: string[];
@@ -74,7 +82,8 @@ const keyOrFail = (k: unknown): CustomerPublicKey => {
 
 /**
  * 08 §2.1, §7.2: a chooser only on sync or link, never with named accounts, and never a downgrade: when the customer's
- * encryption key is post-quantum, the account list must not travel under X25519.
+ * encryption key is post-quantum, the account list must not travel under X25519. W4a: an optional `max`, an integer
+ * from 1 to MAX_CHOICE_ACCOUNTS.
  */
 function assertChooser(c: unknown, ticket: Ticket, customer: CustomerPublicKey, request: ReleaseRequestParams | undefined): ChooserPublicKey {
   const x = c as ChooserPublicKey;
@@ -84,10 +93,11 @@ function assertChooser(c: unknown, ticket: Ticket, customer: CustomerPublicKey, 
   } catch {
     fail("release_invalid");
   }
+  if (x.max !== undefined && !(Number.isInteger(x.max) && x.max >= 1 && x.max <= MAX_CHOICE_ACCOUNTS)) fail("release_invalid");
   if (ticket.operation !== "sync" && ticket.operation !== "link") fail("release_invalid");
   if (request?.accounts !== undefined && request.accounts.length > 0) fail("release_invalid");
   if (isPostQuantumEncKey(customer.encPub) && !isPostQuantumEncKey(x.encPub)) fail("release_invalid");
-  return { encPub: x.encPub };
+  return compact({ encPub: x.encPub, max: x.max });
 }
 
 /** Validate a release against the ticket it was sealed to (00 §9). Returns a clean copy. */
@@ -100,7 +110,8 @@ export function assertRelease(r: unknown, ticket: Ticket): Release {
   if (x.mode === "otp") {
     if (typeof x.otp !== "string" || x.otp.length < 1 || x.otp.length > 32) fail("release_invalid");
     if (x.dek !== undefined || x.fields !== undefined || x.customer !== undefined || x.rekeyTo !== undefined || x.request !== undefined
-      || x.chooser !== undefined || x.accounts !== undefined || x.remember !== undefined || x.saveTo !== undefined) fail("release_invalid");
+      || x.chooser !== undefined || x.accounts !== undefined || x.remember !== undefined || x.saveTo !== undefined
+      || x.saveVersion !== undefined) fail("release_invalid");
     return { ...base, mode: "otp", otp: x.otp };
   }
   if (x.mode === "choice") {
@@ -108,7 +119,8 @@ export function assertRelease(r: unknown, ticket: Ticket): Release {
     if (!isRefList(x.accounts)) fail("release_invalid");
     if (x.remember !== undefined && typeof x.remember !== "boolean") fail("release_invalid");
     if (x.dek !== undefined || x.fields !== undefined || x.device !== undefined || x.otp !== undefined || x.customer !== undefined
-      || x.rekeyTo !== undefined || x.request !== undefined || x.chooser !== undefined || x.saveTo !== undefined) fail("release_invalid");
+      || x.rekeyTo !== undefined || x.request !== undefined || x.chooser !== undefined || x.saveTo !== undefined
+      || x.saveVersion !== undefined) fail("release_invalid");
     return compact({ ...base, mode: "choice" as const, accounts: [...x.accounts], remember: x.remember });
   }
   if (x.mode !== ticket.releaseMode) fail("release_invalid");
@@ -124,7 +136,7 @@ export function assertRelease(r: unknown, ticket: Ticket): Release {
     } catch {
       fail("release_invalid");
     }
-    if (x.fields !== undefined || x.device !== undefined || x.saveTo !== undefined) fail("release_invalid");
+    if (x.fields !== undefined || x.device !== undefined || x.saveTo !== undefined || x.saveVersion !== undefined) fail("release_invalid");
     let rekeyTo: CustomerPublicKey | undefined;
     if (ticket.operation === "rekey") {
       rekeyTo = keyOrFail(x.rekeyTo);
@@ -146,18 +158,25 @@ export function assertRelease(r: unknown, ticket: Ticket): Release {
   }
   if (x.dek !== undefined || x.rekeyTo !== undefined) fail("release_invalid");
   if (x.device !== undefined && (typeof x.device !== "object" || x.device === null || Array.isArray(x.device))) fail("release_invalid");
-  const savedLink = ticket.operation === "link" && ticket.profileId !== null;
+  // A saved link (08 §7.2) or, from 0.6.0, a saved fetch: a fields-mode sync for a saved login (link-account-modes §2).
+  const saved = (ticket.operation === "link" || ticket.operation === "sync") && ticket.profileId !== null;
   let saveTo: CustomerPublicKey | undefined;
   if (x.saveTo !== undefined) {
-    if (!savedLink) fail("release_invalid");
+    if (!saved) fail("release_invalid");
     saveTo = keyOrFail(x.saveTo);
     // The saved login goes only to the key the result is sealed to (which also rules out a suite downgrade).
     if (saveTo.encPub !== customer.encPub) fail("release_invalid");
     if (isPostQuantumEncKey(customer.encPub) && !isPostQuantumEncKey(saveTo.encPub)) fail("release_invalid");
   }
-  // 08 §7.2: a choice on a saved fields-mode link can only be kept by locking the new login to saveTo.
-  if (chooser && savedLink && !saveTo) fail("release_invalid");
-  return compact({ ...base, mode: "fields" as const, fields: x.fields, device: x.device, customer, saveTo, request, chooser });
+  // 08 §7.2, link-account-modes §8.1: a choice on a saved fields-mode link or fetch can only be kept by locking the new
+  // login to saveTo.
+  if (chooser && saved && !saveTo) fail("release_invalid");
+  // link-reconnect §8.1: the version the saved login is re-locked at, for a reconnect of a profile already at N > 0.
+  const saveVersion = x.saveVersion;
+  if (saveVersion !== undefined && (!saveTo || !Number.isSafeInteger(saveVersion) || saveVersion < 2 || saveVersion > 2147483647)) {
+    fail("release_invalid");
+  }
+  return compact({ ...base, mode: "fields" as const, fields: x.fields, device: x.device, customer, saveTo, saveVersion, request, chooser });
 }
 
 /** Seal a release to the worker's temporary key from the ticket. Payload is plain JSON (it may carry floats in device state). */

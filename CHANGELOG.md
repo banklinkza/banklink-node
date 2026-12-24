@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.10.0 — 2026-12-24
+
+- **A lost reply no longer loses a paid fetch (v2).** The client asks the API to keep a finished result and confirms it once it has opened it. While a job runs, a status check that fails on the way (no connection, a request timeout, a 5xx, a rate limit) is repeated after a growing wait, about half a minute in total. Before, the first failure ended the job. A job still running when the client gives up is cancelled and refunded, as before.
+- **`profiles.result(jobId)`** returns a finished result that never reached you. It contacts no bank and costs nothing. You have 15 minutes after the job finished, or 24 hours for a hosted request. `jobId` is on every `CeremonyError` thrown once a job existed. For a one-off fetch, call it on the same client: its throwaway key stays in memory for this, 25 minutes at most. New code `job_not_finished`.
+- `linkRequests.result(id)` and `accessRequests.result(id)` can be called again if they fail on the way.
+- `transport_error` has the HTTP `status` if something on the way answered, such as a gateway's 502. It was always 0.
+- Deploy the API with `Banklink-Keep-Result` before upgrading. Against an older API a result is read once, as in 0.9.0.
+- `verifyWebhookSignature` and `constructWebhookEvent` throw a `TypeError` when the secret is empty. An unset environment variable used to accept webhooks anyone could sign.
+- `customization` on `linkRequests.create` / `accessRequests.create` (v2) and `requests.createLink` / `requests.createAccess` (v1): the name of one of your link customizations, which sets how the hosted page looks and reads. Omitted, your `default` applies; an unknown name is `customization_not_found`. Returned requests include `customization`.
+- `RedirectStatus` includes `failed` and `bank_not_listed`.
+- Test logins `user_one_fails` (one of three accounts can't be read) and `user_password_changed` (every fetch after the link fails with `bank_login_failed`).
+
 ## 0.9.0 — 2026-12-12
 
 - Saved hosted links fetch transactions on the first sign-in by default. Call `linkRequests.result(id)` once for the first batch. Call `profiles.sync` only for a later refresh. Each successful live fetch is billed. Use `fetchTransactions: false` for a setup-only link or remembered FNB account selection. Existing setup links still return account details. Deploy the API with migration 056 before upgrading.

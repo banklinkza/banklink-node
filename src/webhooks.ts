@@ -15,6 +15,9 @@ const DEFAULT_TOLERANCE_SECONDS = 300;
  *
  * During a secret rotation the header carries two `v1` signatures; either
  * matching is enough.
+ *
+ * Throws a TypeError when `secret` is empty: anyone can sign with an empty
+ * secret, so a missing setting must not look like a working check.
  */
 export function verifyWebhookSignature(
   payload: string | Buffer,
@@ -22,6 +25,7 @@ export function verifyWebhookSignature(
   secret: string,
   toleranceSeconds: number = DEFAULT_TOLERANCE_SECONDS,
 ): boolean {
+  if (typeof secret !== 'string' || !secret.trim()) throw new TypeError('The webhook secret is empty. Set it to the whsec_ value from Settings.');
   if (!header) return false;
   const body = typeof payload === 'string' ? payload : payload.toString('utf8');
   const parts = header.split(',').map((p) => p.trim().split('='));

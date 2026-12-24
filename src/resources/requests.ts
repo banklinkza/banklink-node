@@ -19,6 +19,7 @@ export class Requests {
       save_data: params.saveData ?? false,
       expires_at: params.expiresAt,
       redirect_url: params.redirectUrl,
+      customization: params.customization,
     });
     return response.data;
   }
@@ -32,6 +33,7 @@ export class Requests {
       destinations: params.destinations,
       expires_at: params.expiresAt,
       redirect_url: params.redirectUrl,
+      customization: params.customization,
     });
     return response.data;
   }

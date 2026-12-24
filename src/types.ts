@@ -109,6 +109,12 @@ export interface HostedRequestCreateParams {
    * and `banklink_reference` query parameters.
    */
   redirectUrl?: string;
+  /**
+   * The name of one of your link customizations (dashboard: Link requests → Customer page): how the hosted
+   * page looks and reads for this request. Omitted, your `default` customization applies. An unknown
+   * name is refused with `customization_not_found`.
+   */
+  customization?: string;
 }
 
 export interface LinkRequestCreateParams extends HostedRequestCreateParams {
@@ -137,11 +143,16 @@ export interface HostedRequest {
   last_error?: string | null;
   /** Set when the bank fetch succeeded but a webhook/email delivery failed. */
   delivery_error?: string | null;
+  /** The link customization's name; null means your default. */
+  customization?: string | null;
   created_at: string;
 }
 
-/** Value of the `banklink_status` query parameter on your redirect URL. */
-export type RedirectStatus = 'success' | 'cancelled' | 'expired' | 'revoked' | 'already_completed';
+/**
+ * Value of the `banklink_status` query parameter on your redirect URL. `failed`: the customer left
+ * after a failed sign-in. `bank_not_listed`: they chose "My bank isn't listed" (link customizations).
+ */
+export type RedirectStatus = 'success' | 'cancelled' | 'failed' | 'bank_not_listed' | 'expired' | 'revoked' | 'already_completed';
 
 export type WebhookEventType = 'link_request.completed' | 'access_request.completed' | 'pulse.delivered';
 
