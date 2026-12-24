@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.11.0 — 2026-12-24
+
+- Use `verifyRequests.create`, `get` and `revoke` for one-time Verify requests. Use `result` to confirm delivery on opening. Requires a Verify-enabled workspace.
+- In Verify-enabled workspaces, `verifyRequests.saveResult` waits for your application to save a result before confirming delivery. Use `collect` and `acknowledge` for separate steps.
+- `verifyRequests.evaluate` applies exported rental checks to a collected record locally. Each check returns an answer and an explanation. Decisions remain manual.
+
 ## 0.10.0 — 2026-12-24
 
 - **A lost reply no longer loses a paid fetch (v2).** The client asks the API to keep a finished result and confirms it once it has opened it. While a job runs, a status check that fails on the way (no connection, a request timeout, a 5xx, a rate limit) is repeated after a growing wait, about half a minute in total. Before, the first failure ended the job. A job still running when the client gives up is cancelled and refunded, as before.

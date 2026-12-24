@@ -1,6 +1,6 @@
 # @banklink/sdk
 
-Official Banklink SDK for TypeScript and Node.js. Version **0.10.0**, Node 20+. The v2 client bundles `@banklink/crypto` with two production worker roots pinned. V2 is available to every organisation. Your live API key needs the `v2` scope, which you can [turn on for a key](https://docs.banklink.co.za/v2/api-keys) in the dashboard. For Python integrations, see the [Python v2 guide](https://docs.banklink.co.za/v2/python).
+Official Banklink SDK for TypeScript and Node.js. Version **0.11.0**, Node 20+. The v2 client bundles `@banklink/crypto` with two production worker roots pinned. V2 is available to every organisation. Your live API key needs the `v2` scope, which you can [turn on for a key](https://docs.banklink.co.za/v2/api-keys) in the dashboard. For Python integrations, see the [Python v2 guide](https://docs.banklink.co.za/v2/python).
 
 ## Customer-held-key v2
 
@@ -305,6 +305,45 @@ const accessRequest = await banklink.requests.createAccess({
 // Send the hosted URL to your customer.
 console.log(linkRequest.url, accessRequest.url);
 ```
+
+## Verify a rental application (enabled workspaces)
+
+In **Verify → Rules**, select the checks, then **Export rules**. Keep that template and the monthly
+rent in cents with the application. Use the original registered customer key. A Verify-only key for
+this example needs `verify:requests:read`, `verify:results:read` and `verify:results:ack`.
+The website creating links can use a separate `verify:requests:create` key and the public customer
+key ID. Only send the complete SDK link to the intended applicant.
+
+```js
+const request = await client.verifyRequests.create({
+  purpose: 'rental_application', reference, dateFrom, dateTo, customerKeyId,
+});
+// Send request.url privately. Keep request.id with the application.
+```
+
+Use `verifyRequests.get` with the request ID to check its status, or `verifyRequests.revoke` to cancel a pending request.
+Once the API request is completed, save by job ID. In this example `cases.upsert` is your own durable
+database operation. It must finish before the callback returns and raise an error if the write fails.
+
+```js
+import { readFile } from 'node:fs/promises';
+
+const template = JSON.parse(await readFile('banklink-rental-rules.json', 'utf8'));
+await client.verifyRequests.saveResult(requestId, async record => {
+  const checks = client.verifyRequests.evaluate(template, record, rentCents);
+  await cases.upsert(record.jobId, { record, template, rentCents, checks });
+});
+```
+
+The callback receives the opened records, consent, request period and job ID. Treat this as private
+data. Evaluation runs locally. Each check returns `meets`, `does_not_meet` or `cant_tell`, with
+a reason and note. No decision is made. Evaluate the saved record again without another bank call.
+Templates are restricted to the rental purpose and never contain applicant details or a rent amount.
+
+If the write fails, retry `verifyRequests.saveResult` for the same request within 24 hours of completion.
+If a saved job only needs confirmation, call `verifyRequests.acknowledge` with its saved job ID.
+For separate steps use `collect`, save, then `acknowledge`. The original `result` method still
+confirms on opening. Never issue another paid request just to retry saving.
 
 ## Verifying webhooks
 

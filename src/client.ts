@@ -11,7 +11,7 @@ import { readBankProgress } from './bankProgress';
 
 const DEFAULT_BASE_URL = 'https://api.banklink.co.za/v1';
 const DEFAULT_TIMEOUT = 30_000;
-const SDK_VERSION = '0.10.0';
+const SDK_VERSION = '0.11.0';
 
 export class Client {
   private readonly apiKey: string;

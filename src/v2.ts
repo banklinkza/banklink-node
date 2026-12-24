@@ -1,3 +1,5 @@
+import { evaluateRental, type VerifyRecord } from './verifyRules';
+export type { VerifyRecord, VerifyCheck } from './verifyRules';
 import { hkdfSync, randomUUID } from 'node:crypto';
 import * as c from '@banklink/crypto';
 
@@ -30,7 +32,7 @@ export class JobExpiredError extends CeremonyError { constructor(){ super('job_e
  * fix it: the saved choice (or pending marker) stays.
  */
 export class ChoiceRequiredError extends CeremonyError { constructor(){ super('choice_required'); } }
-const safeCodes = new Set(['unauthorized','forbidden','key_exists','profile_exists','profile_not_found','job_not_found','job_exists','approval_invalid','worker_busy','payload_too_large','rotation_incomplete','rotation_conflict','invalid_request','not_found','bank_unavailable','otp_invalid','decrypt_failed','release_invalid','worker_session_lost','rate_limited','ip_not_allowed','test_key_not_supported','org_not_verified','request_not_completed','result_unavailable','customer_key_required','customer_key_not_found','customer_key_not_active','request_unavailable','sandbox_limit','choice_invalid','choice_expired','rotation_blocked_by_browser_logins']);
+const safeCodes = new Set(['unauthorized','forbidden','key_exists','profile_exists','profile_not_found','job_not_found','job_exists','approval_invalid','worker_busy','payload_too_large','rotation_incomplete','rotation_conflict','invalid_request','not_found','bank_unavailable','otp_invalid','decrypt_failed','release_invalid','worker_session_lost','rate_limited','ip_not_allowed','test_key_not_supported','org_not_verified','verify_not_enabled','request_not_completed','result_unavailable','customer_key_required','customer_key_not_found','customer_key_not_active','request_unavailable','sandbox_limit','choice_invalid','choice_expired','rotation_blocked_by_browser_logins']);
 function error(code: unknown, status=0): CeremonyError {
   if(code==='key_required') return new KeyRequiredError();
   if(code==='kid_mismatch') return new KeyMismatchError();
@@ -147,6 +149,8 @@ export interface V2Options {
 }
 export interface ProfileMetadata { kid:string; id:string; bankId:string; nickname:string|null; credentialVersion:number; createdAt:string }
 export interface Bank { bankId:string; needsOtpEveryLogin:boolean; fields:{name:string;label:string;secret:boolean}[];
+  /** Hosted requests can target personal banking, business banking or both. */
+  bankingProfiles?: true;
   /** The bank can list the accounts on a login and read only the ones the customer picks. See `onAccountChoice`. */
   accountChoice?:boolean;
   /** The bank remembers the chosen accounts with a saved login. Only then does a link (`profiles.create` / `verify`) send a chooser. */
@@ -206,6 +210,8 @@ type KeyInfo = c.CustomerPublicKey & {orgId:string;createdAt:string};
 export interface V2HostedRequestInput {
   /** Your internal reference. Customers see your verified organisation name. */
   reference: string;
+  /** Fix a supported bank portal. Omit to let the customer choose where available. */
+  bankingProfile?: 'personal' | 'business' | 'both';
   /** Fix the bank; otherwise the customer picks one. */
   bankId?: string;
   /**
@@ -229,7 +235,24 @@ export interface V2HostedRequestInput {
    */
   customization?: string;
 }
+export type VerifyPurpose = 'customer_onboarding' | 'kyc_review' | 'payment_review' | 'application_review' | 'rental_application';
+export interface V2VerifyRequestInput {
+  purpose: VerifyPurpose;
+  reference: string;
+  dateFrom: string;
+  dateTo: string;
+  customerKeyId?: string;
+  expiresAt?: string;
+}
+export interface V2VerifyRequest extends V2HostedRequest {
+  kind: 'access';
+  customerKeyId: string;
+  purpose: VerifyPurpose;
+  consent: { agreedAt: string; orgName: string; heading: string; intro: string; lines: string[] } | null;
+}
+type HostedPath = 'link-requests' | 'access-requests' | 'verify-requests';
 export interface V2HostedRequest {
+  bankingProfile?: 'personal' | 'business' | 'both';
   id:string; kind:'link'|'access'; status:'pending'|'completed'|'expired'|'revoked'; reference:string; bankId:string|null;
   /** The customer key a saved link is locked to, if any. */
   customerKeyId:string|null;
@@ -485,7 +508,7 @@ export class BanklinkV2 {
    * hold several keys, and the API's default isn't necessarily this one. A seed registered under neither
    * suite's key id is not one of the workspace's keys (KeyMismatchError, nothing created).
    */
-  private async createHosted(path:'link-requests'|'access-requests', input:V2HostedRequestInput):Promise<[V2HostedRequest,V2HostedRequestInput]> {
+  private async createHosted(path:HostedPath, input:V2HostedRequestInput):Promise<[V2HostedRequest,V2HostedRequestInput]> {
     if(input.customerKeyId!==undefined) return [await this.http(`/${path}`,'POST',input),input];
     const kids=await this.ownKids();
     if(!kids.length) return [await this.http(`/${path}`,'POST',input),input];
@@ -496,7 +519,7 @@ export class BanklinkV2 {
     }
     throw new KeyMismatchError();
   }
-  private hostedRequests(path:'link-requests'|'access-requests') {
+  private hostedRequests(path:HostedPath) {
     const kind=path==='link-requests'?'link':'access';
     return {
       create:async(given:V2HostedRequestInput):Promise<V2HostedRequest>=>{
@@ -511,6 +534,7 @@ export class BanklinkV2 {
           if (kind === 'link' && (bound.fetchTransactions === true) !== input.fetchTransactions) {
             throw new CeremonyError('hosted_fetch_mismatch');
           }
+          if (bound.bankingProfile !== input.bankingProfile) throw new CeremonyError('hosted_profile_mismatch');
           return bound;
         } catch(e){await this.http(`/${path}/${segment(r.id)}`,'DELETE').catch(()=>{});throw e;}
       },
@@ -521,40 +545,88 @@ export class BanklinkV2 {
        * completion. Call it again if it fails on the way: the result is there until this has opened it once.
        */
       result:async(id:string):Promise<{jobId:string;profileId:string|null;bankId:string;data:unknown}>=>{
-        const r:V2HostedRequest=await this.hostedRequests(path).get(id);
-        if(r.id!==id||r.status!=='completed'||!r.jobId)throw new CeremonyError('request_not_completed');
-        const jobId=r.jobId;
-        return aboutJob(jobId,async()=>{
-          // Results remain locked to the request's original key after a rotation.
-          // Check first: an API without Banklink-Keep-Result hands a result out once, and the wrong key must not use that up.
-          const keys = await this.local(undefined, r.customerKeyId ?? (await this.keys.current()).kid);
-          const orgId = await this.org(), hosts = await this.hosts();
-          const syncLink = r.kind === 'link' && r.fetchTransactions === true;
-          const state=await this.job(jobId,undefined,syncLink ? SAVED_FETCH : undefined);
-          if(state.jobId!==jobId||state.status!=='completed'||!state.sealedResult||!state.ticket)throw new CeremonyError('result_unavailable');
-          return this.open(state,keys,hosts,{orgId,profileId:r.profileId,...(r.bankId?{bankId:r.bankId}:{}),operation:r.kind==='link' && !syncLink?'link':'sync',releaseMode:'fields',credentialVersion:null});
-        });
+        return this.openHosted(path, id, await this.hostedRequests(path).get(id), true);
       },
     };
   }
+  private async openHosted(path:HostedPath, id:string, r:V2HostedRequest, confirm:boolean) {
+    if(r.id!==id||r.status!=='completed'||!r.jobId)throw new CeremonyError('request_not_completed');
+    if (path === 'verify-requests' && (!r.customerKeyId || r.profileId !== null || !(r as V2VerifyRequest).consent))
+      throw new CeremonyError('verify_request_mismatch');
+    const jobId=r.jobId;
+    return aboutJob(jobId,async()=>{
+      // Results remain locked to the request's original key after a rotation.
+      // Check first: an API without Banklink-Keep-Result hands a result out once, and the wrong key must not use that up.
+      const keys = await this.local(undefined, r.customerKeyId ?? (await this.keys.current()).kid);
+      const orgId = await this.org(), hosts = await this.hosts();
+      const syncLink = r.kind === 'link' && r.fetchTransactions === true;
+      const state=await this.job(jobId,undefined,syncLink ? SAVED_FETCH : undefined);
+      if(state.jobId!==jobId||state.status!=='completed'||!state.sealedResult||!state.ticket)throw new CeremonyError('result_unavailable');
+      return this.open(state,keys,hosts,{orgId,profileId:r.profileId,...(r.bankId?{bankId:r.bankId}:{}),operation:r.kind==='link' && !syncLink?'link':'sync',releaseMode:'fields',credentialVersion:null},confirm);
+    });
+  }
+
+  private async collectVerify(id: string): Promise<VerifyRecord> {
+    const r = await this.verifyRequests.get(id);
+    if (!r.consent?.agreedAt || !r.completedAt || !r.dateRange?.dateFrom || !r.dateRange.dateTo)
+      throw new CeremonyError('request_not_completed');
+    const result = await this.openHosted('verify-requests', id, r, false);
+    return { requestId: id, purpose: r.purpose, consent: r.consent, completedAt: r.completedAt,
+      dateFrom: r.dateRange.dateFrom, dateTo: r.dateRange.dateTo,
+      bankId: result.bankId, jobId: result.jobId, data: result.data };
+  }
+
   /**
    * Opens a finished job's result with only the API's reply to go on, then confirms it. The ticket, signed by the worker
    * that ran the job, says whose result it is: it is checked as at its issue time, against what the caller knows (`expect`).
    */
-  private async open(state:any,keys:c.CustomerKeys,hosts:c.HostList,expect:Partial<c.TicketExpectations>&{orgId:string}):Promise<{jobId:string;profileId:string|null;bankId:string;data:unknown}> {
+  private async open(state:any,keys:c.CustomerKeys,hosts:c.HostList,expect:Partial<c.TicketExpectations>&{orgId:string},confirm=true):Promise<{jobId:string;profileId:string|null;bankId:string;data:unknown}> {
     let t:c.Ticket,data:unknown;
     try{
       t=c.verifyTicket(state.ticket,state.ticketSig,hosts,{...state.ticket,...expect},{now:()=>new Date(Date.parse(state.ticket.issuedAt))});
       if(t.jobId!==state.jobId)throw new TicketInvalidError();
       data=await c.customerOpenResult(state.sealedResult,keys,c.ticketHash(t),t.jobId);
     }catch{throw new TicketInvalidError();}
-    await this.confirm(t.jobId);
+    if(confirm) await this.confirm(t.jobId);
     return {jobId:t.jobId,profileId:t.profileId,bankId:t.bankId,data};
   }
   /** Hosted links save a profile and fetch in one sign-in. Use sync only for subsequent refreshes. */
   readonly linkRequests=this.hostedRequests('link-requests');
   /** Hosted one-off fetches: nothing is saved; collect the transactions with `result()`. */
   readonly accessRequests=this.hostedRequests('access-requests');
+  /** One-time Verify requests. Purpose and dates are shown before sign-in. Keep local review rules out of the request. */
+  readonly verifyRequests = {
+    create: async ({ purpose, reference, dateFrom, dateTo, customerKeyId, expiresAt }: V2VerifyRequestInput): Promise<V2VerifyRequest> => {
+      const input = { purpose, reference, dateFrom, dateTo, customerKeyId, expiresAt };
+      const api = this.hostedRequests('verify-requests');
+      const r = await api.create(input) as V2VerifyRequest;
+      if (r.purpose !== purpose || !r.customerKeyId || r.dateRange?.dateFrom !== dateFrom || r.dateRange?.dateTo !== dateTo) {
+        await api.revoke(r.id).catch(() => {});
+        throw new CeremonyError('verify_request_mismatch');
+      }
+      return r;
+    },
+    get: async (id: string): Promise<V2VerifyRequest> => this.hostedRequests('verify-requests').get(id) as Promise<V2VerifyRequest>,
+    revoke: this.hostedRequests('verify-requests').revoke,
+    result: this.hostedRequests('verify-requests').result,
+    /** Keeps the encrypted delivery available for retries until acknowledged or expired. */
+    collect: (id: string): Promise<VerifyRecord> => this.collectVerify(id),
+    evaluate: evaluateRental,
+    /** Retry just this step by saved job ID after a lost response. */
+    acknowledge: async (jobId: string): Promise<void> => aboutJob(jobId, async () => {
+      await this.repeat(() => this.http('/jobs/' + segment(jobId) + '/result', 'DELETE', undefined, undefined, { 'Banklink-Verify-Result': '1' }), 3);
+    }),
+    /** Upsert by jobId. A rejected save leaves the delivery available for another attempt. */
+    saveResult: async (id: string, save: (record: VerifyRecord) => Promise<void> | void): Promise<VerifyRecord> => {
+      if (typeof save !== 'function') throw new CeremonyError('invalid_options');
+      const record = await this.collectVerify(id);
+      const jobId = record.jobId;
+      const saved: unknown = await save(record);
+      if (saved === false) throw new CeremonyError('save_failed');
+      await this.verifyRequests.acknowledge(jobId);
+      return record;
+    },
+  };
   readonly profiles={
     list:():Promise<ProfileMetadata[]>=>this.http('/profiles'),
     delete:async(id:string)=>{await this.http(`/profiles/${segment(id)}`,'DELETE');},

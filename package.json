@@ -1,6 +1,6 @@
 {
   "name": "@banklink/sdk",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Official Banklink SDK for TypeScript and Node.js",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -11,12 +11,13 @@
     "dist/errors*",
     "dist/types*",
     "dist/v2*",
+    "dist/verifyRules*",
     "dist/local*",
     "dist/webhooks*",
     "dist/resources"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node scripts/copy-verify-rules.mjs",
     "prepublishOnly": "npm run build && node scripts/check-release.mjs node_modules/@banklink/crypto"
   },
   "keywords": [
